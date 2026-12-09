@@ -1,10 +1,10 @@
 using System;
 using System.Text;
-using System.Drawing;
 using System.Threading;
 using System.Net;
 using System.IO;
 using System.Diagnostics;
+using System.Drawing;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -36,8 +36,6 @@ public class SphSearch {
     [DllImport("user32.dll")]
     public static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc enumProc, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
-    public static extern int GetWindowText(IntPtr hWnd, StringBuilder title, int size);
-    [DllImport("user32.dll", CharSet = CharSet.Auto)]
     public static extern int GetClassName(IntPtr hWnd, StringBuilder className, int size);
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -47,26 +45,12 @@ public class SphSearch {
     public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     public static extern bool BringWindowToTop(IntPtr hWnd);
-    [StructLayout(LayoutKind.Sequential)]
-    public struct POINT {
-        public int X;
-        public int Y;
-    }
-
     [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")]
-    public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
-    [DllImport("user32.dll")]
-    public static extern bool GetCursorPos(out POINT lpPoint);
-    [DllImport("user32.dll")]
-    public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool SetCursorPos(int X, int Y);
+    public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     // ShellExecute 原生协议唤醒 (零物理按键模拟)
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -91,6 +75,8 @@ public class SphSearch {
     public static extern IntPtr GlobalLock(IntPtr hMem);
     [DllImport("kernel32.dll")]
     public static extern bool GlobalUnlock(IntPtr hMem);
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GlobalFree(IntPtr hMem);
 
     // 进程路径获取 (32/64位安全)
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -112,13 +98,14 @@ public class SphSearch {
     const int ROLE_SYSTEM_TEXT     = 42;
     const int TOP_BAR_MAX_HEIGHT   = 160; // 兼容最高 250% DPI 缩放
 
-    const uint WM_MOUSEMOVE        = 0x0200;
-    const uint WM_LBUTTONDOWN      = 0x0201;
-    const uint WM_LBUTTONUP        = 0x0202;
-    const int  MK_LBUTTON          = 0x0001;
+    const int ROLE_SYSTEM_PUSHBUTTON = 43;
+    const int STATE_SYSTEM_UNAVAILABLE = 0x1;
+    const int STATE_SYSTEM_FOCUSED = 0x4;
+    const int STATE_SYSTEM_INVISIBLE = 0x8000;
+    const int STATE_SYSTEM_OFFSCREEN = 0x10000;
+    const int STATE_SYSTEM_FOCUSABLE = 0x100000;
+    const int SELFLAG_TAKEFOCUS = 1;
 
-    const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
-    const uint MOUSEEVENTF_LEFTUP   = 0x0004;
     const uint KEYEVENTF_KEYUP      = 0x0002;
     const int SW_RESTORE            = 9;
     const byte VK_CONTROL           = 0x11;
@@ -158,11 +145,6 @@ public class SphSearch {
         try { return el.Current.ClassName ?? string.Empty; } catch { return string.Empty; }
     }
 
-    static string SafeGetName(AutomationElement el) {
-        if (el == null) return string.Empty;
-        try { return el.Current.Name ?? string.Empty; } catch { return string.Empty; }
-    }
-
     static Rect SafeGetBoundingRectangle(AutomationElement el) {
         if (el == null) return Rect.Empty;
         try { return el.Current.BoundingRectangle; } catch { return Rect.Empty; }
@@ -178,26 +160,22 @@ public class SphSearch {
     // ----------------------------------------------------
     class SearchBtnInfo {
         public string Source;
-        public int Cx;
-        public int Cy;
         public AutomationElement UiaEl;
-        public IAccessible MsaaEl;
+        public InvokePattern UiaAction;
+        public Rect IconBounds = Rect.Empty;
+        public MsaaElement MsaaEl;
     }
 
     class OmniboxInfo {
         public string Source;
-        public int Cx;
-        public int Cy;
-        public int Width;
         public AutomationElement UiaEl;
-        public IAccessible MsaaEl;
+        public MsaaElement MsaaEl;
     }
 
     static CacheRequest CreateTopBarCacheRequest() {
         var req = new CacheRequest();
         req.TreeScope = TreeScope.Element;
         req.Add(AutomationElement.ClassNameProperty);
-        req.Add(AutomationElement.NameProperty);
         req.Add(AutomationElement.ControlTypeProperty);
         req.Add(AutomationElement.BoundingRectangleProperty);
         return req;
@@ -205,10 +183,6 @@ public class SphSearch {
 
     static string SafeCachedClassName(AutomationElement el) {
         try { return el != null ? (el.Cached.ClassName ?? string.Empty) : string.Empty; } catch { return SafeGetClassName(el); }
-    }
-
-    static string SafeCachedName(AutomationElement el) {
-        try { return el != null ? (el.Cached.Name ?? string.Empty) : string.Empty; } catch { return SafeGetName(el); }
     }
 
     static Rect SafeCachedRect(AutomationElement el) {
@@ -284,248 +258,435 @@ public class SphSearch {
         return new object[0];
     }
 
-    static string SafeMsaaName(IAccessible acc) {
-        if (acc == null) return string.Empty;
-        try { return acc.get_accName(0) ?? string.Empty; } catch { return string.Empty; }
-    }
+    // MSAA 的简单子元素由父对象和子 ID 一起标识。
+    class MsaaElement {
+        public readonly IAccessible Accessible;
+        public readonly int ChildId;
 
-    static string SafeMsaaValue(IAccessible acc) {
-        if (acc == null) return string.Empty;
-        try { return acc.get_accValue(0) ?? string.Empty; } catch { return string.Empty; }
-    }
+        public MsaaElement(IAccessible accessible, int childId) {
+            Accessible = accessible;
+            ChildId = childId;
+        }
 
-    static int SafeMsaaRole(IAccessible acc) {
-        if (acc == null) return 0;
-        try {
-            object r = acc.get_accRole(0);
-            if (r is int) return (int)r;
-            int parsed;
-            if (r != null && int.TryParse(r.ToString(), out parsed)) return parsed;
-        } catch {}
-        return 0;
-    }
+        public Rect ReadBounds() {
+            try {
+                int x, y, width, height;
+                Accessible.accLocation(out x, out y, out width, out height, ChildId);
+                if (width > 0 && height > 0) return new Rect(x, y, width, height);
+            } catch {}
+            return Rect.Empty;
+        }
 
-    static bool SafeMsaaLocation(IAccessible acc, out int x, out int y, out int w, out int h) {
-        x = y = w = h = 0;
-        if (acc == null) return false;
-        try {
-            acc.accLocation(out x, out y, out w, out h, 0);
-            return w > 0 && h > 0;
-        } catch {
-            return false;
+        public int ReadState() {
+            try { return Convert.ToInt32(Accessible.get_accState(ChildId)); }
+            catch { return STATE_SYSTEM_UNAVAILABLE; }
         }
     }
 
-    static void ScanMsaaTopBarRec(IAccessible acc, int depth, int winTop, int omniMinWidth,
-        ref OmniboxInfo foundOmni, ref SearchBtnInfo foundBtn) {
-        if (acc == null || depth > 10 || (foundOmni != null && foundBtn != null)) return;
-        int role = SafeMsaaRole(acc);
-        if (role == ROLE_SYSTEM_DOCUMENT) return;
+    static bool HasAddressBarName(string name) {
+        return name == "地址和搜索栏" || name == "地址栏" || name == "搜索或输入网址" ||
+            string.Equals(name, "Address and search bar", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "Address bar", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, "Search or type a URL", StringComparison.OrdinalIgnoreCase);
+    }
 
-        int ax, ay, aw, ah;
-        bool hasLoc = SafeMsaaLocation(acc, out ax, out ay, out aw, out ah);
-        if (hasLoc && ay >= winTop + TOP_BAR_MAX_HEIGHT) return;
+    static bool IsInTitleBar(Rect bounds, Rect window) {
+        return !bounds.IsEmpty && !window.IsEmpty && bounds.Width > 0 && bounds.Height > 0 &&
+            window.Contains(bounds) && bounds.Top < window.Top + TOP_BAR_MAX_HEIGHT;
+    }
 
-        if (foundOmni == null && role == ROLE_SYSTEM_TEXT && hasLoc && aw >= omniMinWidth && ah >= 12 && ay < winTop + TOP_BAR_MAX_HEIGHT) {
-            string name = SafeMsaaName(acc);
-            if (name.Contains("地址") || name.Contains("搜索") || name.IndexOf("Address", StringComparison.OrdinalIgnoreCase) >= 0 || string.IsNullOrEmpty(name)) {
-                foundOmni = new OmniboxInfo {
-                    Source = "MSAA:AddressBar",
-                    Cx = ax + Math.Min(50, aw / 2),
-                    Cy = ay + ah / 2,
-                    Width = aw,
-                    MsaaEl = acc
-                };
-            }
-        }
+    static void CollectMsaaAddressControls(MsaaElement el, int depth, Rect winRect,
+        List<OmniboxInfo> inputs, List<SearchBtnInfo> buttons) {
+        if (depth > 10) return;
+        try {
+            int role = Convert.ToInt32(el.Accessible.get_accRole(el.ChildId));
+            if (role == ROLE_SYSTEM_DOCUMENT) return;
+            Rect bounds = el.ReadBounds();
+            if (!bounds.IsEmpty && bounds.Top >= winRect.Top + TOP_BAR_MAX_HEIGHT) return;
 
-        object[] children = GetMsaaChildren(acc);
-        if (foundBtn == null && depth <= 8 && children.Length > 0) {
-            bool hasReload = false;
-            int reloadRight = 0;
-            foreach (object ch in children) {
-                IAccessible ca = ch as IAccessible;
-                if (ca == null) continue;
-                string name = SafeMsaaName(ca);
-                if (name == "重新加载" || name.Equals("Reload", StringComparison.OrdinalIgnoreCase) || name == "刷新") {
-                    int rx, ry, rw, rh;
-                    if (SafeMsaaLocation(ca, out rx, out ry, out rw, out rh)) reloadRight = rx + rw;
-                    hasReload = true;
-                    break;
+            if ((role == ROLE_SYSTEM_TEXT || (buttons != null && role == ROLE_SYSTEM_PUSHBUTTON)) &&
+                IsInTitleBar(bounds, winRect) && HasAddressBarName(el.Accessible.get_accName(el.ChildId))) {
+                int state = el.ReadState();
+                int unavailable = STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN;
+                if ((state & unavailable) == 0) {
+                    if (role == ROLE_SYSTEM_TEXT && (state & STATE_SYSTEM_FOCUSABLE) != 0) {
+                        inputs.Add(new OmniboxInfo { Source = "MSAA:AddressBar", MsaaEl = el });
+                    } else if (role == ROLE_SYSTEM_PUSHBUTTON &&
+                        !string.IsNullOrEmpty(el.Accessible.get_accDefaultAction(el.ChildId))) {
+                        buttons.Add(new SearchBtnInfo { Source = "MSAA:AddressBarButton", MsaaEl = el });
+                    }
                 }
             }
-            if (hasReload) {
-                foreach (object ch in children) {
-                    IAccessible ca = ch as IAccessible;
-                    if (ca == null) continue;
-                    foreach (object sub in GetMsaaChildren(ca)) {
-                        IAccessible sa = sub as IAccessible;
-                        if (sa == null) continue;
-                        int sx, sy, sw, sh;
-                        if (!SafeMsaaLocation(sa, out sx, out sy, out sw, out sh)) continue;
-                        int subCc = 0;
-                        try { subCc = sa.accChildCount; } catch {}
-                        if (subCc == 0 && sw >= 20 && sw <= 72 && sh >= 20 && sh <= 72 &&
-                            Math.Abs(sw - sh) <= 10 && sx >= reloadRight - 5 && sy < winTop + TOP_BAR_MAX_HEIGHT) {
-                            foundBtn = new SearchBtnInfo {
-                                Source = "MSAA:TabBarSearchBtn",
-                                Cx = sx + sw / 2,
-                                Cy = sy + sh / 2,
-                                MsaaEl = sa
-                            };
-                            break;
+        } catch {}
+
+        if (el.ChildId != 0) return;
+        foreach (object child in GetMsaaChildren(el.Accessible)) {
+            IAccessible childAccessible = child as IAccessible;
+            if (childAccessible != null) {
+                CollectMsaaAddressControls(new MsaaElement(childAccessible, 0), depth + 1, winRect, inputs, buttons);
+            } else if (child is int && (int)child > 0) {
+                CollectMsaaAddressControls(new MsaaElement(el.Accessible, (int)child), depth + 1, winRect, inputs, buttons);
+            }
+        }
+    }
+
+    static void ScanMsaaAddressBar(IntPtr hWnd, Rect winRect, bool findButton,
+        out OmniboxInfo openOmni, out SearchBtnInfo searchBtn) {
+        openOmni = null;
+        searchBtn = null;
+        IAccessible root = GetMsaaRoot(hWnd);
+        if (root == null) return;
+
+        var inputs = new List<OmniboxInfo>();
+        var buttons = findButton ? new List<SearchBtnInfo>() : null;
+        CollectMsaaAddressControls(new MsaaElement(root, 0), 0, winRect, inputs, buttons);
+        if (inputs.Count == 1) openOmni = inputs[0];
+        if (inputs.Count == 0 && buttons != null && buttons.Count == 1) searchBtn = buttons[0];
+    }
+
+    static bool ScanUiaAddressBar(AutomationElement winEl, Rect winRect, int winTop, bool findButton,
+        out OmniboxInfo openOmni, out SearchBtnInfo searchBtn) {
+        openOmni = null;
+        searchBtn = null;
+        var inputs = new List<OmniboxInfo>();
+        var buttons = new List<SearchBtnInfo>();
+        var walker = TreeWalker.RawViewWalker;
+        var cache = CreateTopBarCacheRequest();
+        bool foundLocationBar = false;
+
+        foreach (AutomationElement container in CollectTopBarUiaElements(winEl, winTop)) {
+            Rect containerBounds = SafeCachedRect(container);
+            if (SafeCachedClassName(container) != "LocationBarView" ||
+                !IsInTitleBar(containerBounds, winRect)) continue;
+
+            try {
+                AutomationElement input = null;
+                var locationButtons = new List<SearchBtnInfo>();
+                int inputCount = 0;
+                for (var child = walker.GetFirstChild(container, cache); child != null;
+                    child = walker.GetNextSibling(child, cache)) {
+                    string cls = SafeCachedClassName(child);
+                    ControlType type = SafeCachedControlType(child);
+                    if (cls == "OmniboxViewViews" && type == ControlType.Edit) {
+                        input = child;
+                        inputCount++;
+                    } else if (findButton && cls == "ImageButton" && type == ControlType.Button &&
+                        IsInTitleBar(SafeCachedRect(child), winRect) && child.Current.IsEnabled && !child.Current.IsOffscreen) {
+                        object pattern;
+                        if (child.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) {
+                            locationButtons.Add(new SearchBtnInfo {
+                                Source = "UIA2:LocationBarView/ImageButton", UiaEl = child, UiaAction = (InvokePattern)pattern
+                            });
                         }
                     }
-                    if (foundBtn != null) break;
                 }
+
+                if (inputCount == 0) continue;
+                foundLocationBar = true;
+                if (inputCount != 1) continue;
+
+                Rect inputBounds = SafeCachedRect(input);
+                var inputState = input.Current;
+                // 收起的地址栏也可能暴露一个非空矩形，但它在 LocationBarView 外且不可聚焦。
+                bool inputInContainer = !inputBounds.IsEmpty && inputBounds.Width > 0 && inputBounds.Height > 0 &&
+                    containerBounds.Contains(inputBounds);
+                if (!inputInContainer && !inputState.IsKeyboardFocusable) {
+                    buttons.AddRange(locationButtons);
+                    continue;
+                }
+
+                object valuePattern;
+                if (inputInContainer && !inputState.IsOffscreen && inputState.IsEnabled && inputState.IsKeyboardFocusable &&
+                    input.TryGetCurrentPattern(ValuePattern.Pattern, out valuePattern) &&
+                    !((ValuePattern)valuePattern).Current.IsReadOnly) {
+                    inputs.Add(new OmniboxInfo { Source = "UIA2:Omnibox", UiaEl = input });
+                }
+            } catch (ElementNotAvailableException) {}
+        }
+
+        if (inputs.Count == 1) openOmni = inputs[0];
+        if (inputs.Count == 0) {
+            if (buttons.Count == 1) {
+                searchBtn = buttons[0];
+            } else if (buttons.Count > 1) {
+                searchBtn = SearchIcon.FindUnique(new IntPtr(winEl.Current.NativeWindowHandle), buttons);
+            }
+        }
+        return foundLocationBar;
+    }
+
+    // UIA 未提供按钮名称时，只在多个已确认的地址栏候选之间比较放大镜图形。
+    static class SearchIcon {
+        const int GA_ROOT = 2;
+        static readonly IntPtr PerMonitorDpiAware = new IntPtr(-3);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetAncestor(IntPtr hWnd, int flags);
+
+        static bool IsWindowAtPoint(IntPtr hWnd, int x, int y) {
+            return GetAncestor(WindowFromPoint(new System.Drawing.Point(x, y)), GA_ROOT) == hWnd;
+        }
+
+        public static SearchBtnInfo FindUnique(IntPtr hWnd, List<SearchBtnInfo> candidates) {
+            if (hWnd == IntPtr.Zero || GetForegroundWindow() != hWnd) return null;
+
+            try {
+                IntPtr previousContext = SetThreadDpiAwarenessContext(PerMonitorDpiAware);
+                if (previousContext == IntPtr.Zero) return null;
+                try {
+                    SearchBtnInfo match = null;
+                    var occupied = new List<Rect>();
+                    foreach (SearchBtnInfo candidate in candidates) {
+                        Rect bounds = candidate.UiaEl.Current.BoundingRectangle;
+                        if (bounds.IsEmpty || bounds.Width < 16 || bounds.Height < 16 ||
+                            bounds.Width > 128 || bounds.Height > 128) return null;
+                        foreach (Rect other in occupied) {
+                            Rect overlap = Rect.Intersect(bounds, other);
+                            if (!overlap.IsEmpty && overlap.Width > 0 && overlap.Height > 0) return null;
+                        }
+                        occupied.Add(bounds);
+
+                        int left = (int)Math.Ceiling(bounds.Left);
+                        int top = (int)Math.Ceiling(bounds.Top);
+                        int right = (int)Math.Floor(bounds.Right);
+                        int bottom = (int)Math.Floor(bounds.Bottom);
+                        if (!IsWindowAtPoint(hWnd, left, top) || !IsWindowAtPoint(hWnd, right - 1, top) ||
+                            !IsWindowAtPoint(hWnd, left, bottom - 1) || !IsWindowAtPoint(hWnd, right - 1, bottom - 1) ||
+                            !IsWindowAtPoint(hWnd, (left + right) / 2, (top + bottom) / 2)) return null;
+
+                        using (var bitmap = new Bitmap(right - left, bottom - top)) {
+                            using (Graphics graphics = Graphics.FromImage(bitmap)) {
+                                graphics.CopyFromScreen(left, top, 0, 0, bitmap.Size);
+                            }
+                            if (!IsMagnifier(bitmap)) continue;
+                        }
+
+                        if (match != null) return null;
+                        candidate.IconBounds = bounds;
+                        match = candidate;
+                    }
+
+                    if (match != null && GetForegroundWindow() == hWnd &&
+                        match.UiaEl.Current.BoundingRectangle == match.IconBounds) {
+                        match.Source += "/Magnifier";
+                        return match;
+                    }
+                    return null;
+                } finally {
+                    SetThreadDpiAwarenessContext(previousContext);
+                }
+            } catch (Exception ex) {
+                LogWarn("Step2", "无法读取搜索图标: " + ex.Message);
+                return null;
             }
         }
 
-        foreach (object ch in children) {
-            IAccessible ca = ch as IAccessible;
-            if (ca != null) {
-                ScanMsaaTopBarRec(ca, depth + 1, winTop, omniMinWidth, ref foundOmni, ref foundBtn);
-                if (foundOmni != null && foundBtn != null) return;
+        static bool IsMagnifier(Bitmap bitmap) {
+            int inset = Math.Max(2, Math.Min(bitmap.Width, bitmap.Height) / 6);
+            int width = bitmap.Width - 2 * inset;
+            int height = bitmap.Height - 2 * inset;
+            if (width < 6 || height < 6) return false;
+
+            var levels = new int[width, height];
+            var border = new List<int>();
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    Color color = bitmap.GetPixel(x + inset, y + inset);
+                    int level = (299 * color.R + 587 * color.G + 114 * color.B) / 1000;
+                    levels[x, y] = level;
+                    if (x == 0 || y == 0 || x == width - 1 || y == height - 1) border.Add(level);
+                }
             }
+            border.Sort();
+            int background = border[border.Count / 2];
+            int peak = 0;
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    levels[x, y] = Math.Abs(levels[x, y] - background);
+                    peak = Math.Max(peak, levels[x, y]);
+                }
+            }
+            if (peak < 40) return false;
+
+            double threshold = Math.Max(22, peak * 0.28);
+            int left = width, right = -1, top = height, bottom = -1;
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) {
+                    if (levels[x, y] < threshold) continue;
+                    left = Math.Min(left, x);
+                    right = Math.Max(right, x);
+                    top = Math.Min(top, y);
+                    bottom = Math.Max(bottom, y);
+                }
+            }
+
+            int spanX = right - left + 1;
+            int spanY = bottom - top + 1;
+            if (spanX < 6 || spanY < 6 || spanX < spanY * 0.76 || spanX > spanY * 1.33 ||
+                left == 0 || top == 0 || right == width - 1 || bottom == height - 1) return false;
+
+            // 将实际笔画缩放到同一坐标范围，对照圆环和右下斜柄。
+            int intersection = 0, union = 0, handle = 0, handleOverlap = 0;
+            int hole = 0, filledHole = 0;
+            for (int y = top; y <= bottom; y++) {
+                for (int x = left; x <= right; x++) {
+                    double u = (x - left + 0.5) / spanX;
+                    double v = (y - top + 0.5) / spanY;
+                    double dx = u - 0.42, dy = v - 0.42;
+                    double radius = Math.Sqrt(dx * dx + dy * dy);
+                    bool ring = Math.Abs(radius - 0.38) <= 0.067;
+                    bool stem = (u + v) / 2 >= 0.72 && Math.Abs(u - v) <= 0.10;
+                    bool ink = levels[x, y] >= threshold;
+                    if (ink || ring || stem) union++;
+                    if (ink && (ring || stem)) intersection++;
+                    if (radius <= 0.20) {
+                        hole++;
+                        if (ink) filledHole++;
+                    }
+                    if (stem) {
+                        handle++;
+                        if (ink) handleOverlap++;
+                    }
+                }
+            }
+            return union > 0 && handle > 0 && hole > 0 && intersection >= union * 0.60 &&
+                handleOverlap >= handle * 0.75 && filledHole <= hole * 0.10;
         }
     }
 
     static void ScanTopBarOnce(IntPtr hWnd, AutomationElement winEl, Rect winRect, int winTop,
         out OmniboxInfo openOmni, out SearchBtnInfo searchBtn) {
-        openOmni = null;
-        searchBtn = null;
-
-        // 1. 先扫一次 UIA2（CacheRequest 批量拉属性 + 跳过网页正文）
-        var topEls = CollectTopBarUiaElements(winEl, winTop);
-        AutomationElement minBtn = null;
-        for (int i = 0; i < topEls.Count; i++) {
-            var el = topEls[i];
-            string cls = SafeCachedClassName(el);
-            Rect r = SafeCachedRect(el);
-            if (openOmni == null && cls.Contains("OmniboxViewViews") && r.Width > 100 && r.Left < winRect.Right - 150) {
-                openOmni = new OmniboxInfo {
-                    Source = "UIA2:Omnibox",
-                    Cx = (int)(r.Left + Math.Min(50, r.Width / 2)),
-                    Cy = (int)(r.Top + r.Height / 2),
-                    Width = (int)r.Width,
-                    UiaEl = el
-                };
-                return;
-            }
-            if (searchBtn == null && (cls.Contains("LocationBarView") || cls.Contains("ToolbarView"))) {
-                if (r.Top < winRect.Top + TOP_BAR_MAX_HEIGHT && r.Width > 0 && r.Height > 0) {
-                    searchBtn = new SearchBtnInfo {
-                        Source = "UIA2:LocationBarView",
-                        Cx = (int)(r.Left + r.Width / 2),
-                        Cy = (int)(r.Top + r.Height / 2),
-                        UiaEl = el
-                    };
-                }
-            }
-            if (minBtn == null && SafeCachedName(el) == "最小化") {
-                minBtn = el;
-            }
-        }
-
-        if (searchBtn == null && minBtn != null) {
-            Rect minR = SafeCachedRect(minBtn);
-            for (int i = 0; i < topEls.Count; i++) {
-                Rect r = SafeCachedRect(topEls[i]);
-                if (r.Top >= minR.Top - 10 && r.Top <= minR.Bottom + 10 &&
-                    r.Right <= minR.Left + 5 && r.Left >= minR.Left - 80 && r.Width >= 16) {
-                    searchBtn = new SearchBtnInfo {
-                        Source = "UIA2:MinimizeAdjacent",
-                        Cx = (int)(r.Left + r.Width / 2),
-                        Cy = (int)(r.Top + r.Height / 2),
-                        UiaEl = topEls[i]
-                    };
-                    break;
-                }
-            }
-        }
-
-        if (openOmni != null || searchBtn != null) return;
-
-        // 2. UIA2 未命中 -> 单次 MSAA 扫描同时定位已展开输入框或放大镜按钮
-        IAccessible root = GetMsaaRoot(hWnd);
-        if (root != null) {
-            ScanMsaaTopBarRec(root, 0, winTop, 100, ref openOmni, ref searchBtn);
+        if (!ScanUiaAddressBar(winEl, winRect, winTop, true, out openOmni, out searchBtn)) {
+            ScanMsaaAddressBar(hWnd, winRect, true, out openOmni, out searchBtn);
         }
     }
 
-    static OmniboxInfo FindOmniboxUia(AutomationElement winEl, Rect winRect, int winTop, int minWidth) {
-        try {
-            var topEls = CollectTopBarUiaElements(winEl, winTop);
-            for (int i = 0; i < topEls.Count; i++) {
-                var el = topEls[i];
-                string cls = SafeCachedClassName(el);
-                Rect r = SafeCachedRect(el);
-                ControlType ct = SafeCachedControlType(el);
-                if ((cls.Contains("OmniboxViewViews") || ct == ControlType.Edit) &&
-                    r.Width >= minWidth && r.Left < winRect.Right - 100) {
-                    return new OmniboxInfo {
-                        Source = "UIA2:Omnibox",
-                        Cx = (int)(r.Left + Math.Min(50, r.Width / 2)),
-                        Cy = (int)(r.Top + r.Height / 2),
-                        Width = (int)r.Width,
-                        UiaEl = el
-                    };
+    static OmniboxInfo WaitForOmnibox(IntPtr hWnd, AutomationElement winEl, bool useMsaa, int timeoutMs) {
+        Stopwatch timer = Stopwatch.StartNew();
+        while (timer.ElapsedMilliseconds < timeoutMs) {
+            Rect winRect = SafeGetBoundingRectangle(winEl);
+            if (!winRect.IsEmpty) {
+                OmniboxInfo box;
+                SearchBtnInfo unused;
+                if (useMsaa) {
+                    ScanMsaaAddressBar(hWnd, winRect, false, out box, out unused);
+                } else {
+                    ScanUiaAddressBar(winEl, winRect, (int)winRect.Top, false, out box, out unused);
                 }
+                if (box != null) return box;
             }
-        } catch {}
-        return null;
-    }
-
-    static OmniboxInfo FindOmniboxMsaa(IntPtr hWnd, IAccessible hintContainer, int winTop, int minWidth) {
-        if (hintContainer != null) {
-            OmniboxInfo quickOmni = null;
-            SearchBtnInfo dummy = new SearchBtnInfo();
-            ScanMsaaTopBarRec(hintContainer, 0, winTop, minWidth, ref quickOmni, ref dummy);
-            if (quickOmni != null) return quickOmni;
-        }
-        IAccessible root = GetMsaaRoot(hWnd);
-        if (root != null) {
-            OmniboxInfo omni = null;
-            SearchBtnInfo dummy = new SearchBtnInfo();
-            ScanMsaaTopBarRec(root, 0, winTop, minWidth, ref omni, ref dummy);
-            return omni;
-        }
-        return null;
-    }
-
-    static OmniboxInfo WaitForOmnibox(IntPtr hWnd, AutomationElement winEl, Rect winRect, int winTop, int minWidth, int timeoutMs, bool preferMsaa, IAccessible msaaHint) {
-        Stopwatch sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < timeoutMs) {
-            OmniboxInfo box = preferMsaa
-                ? (FindOmniboxMsaa(hWnd, msaaHint, winTop, minWidth) ?? FindOmniboxUia(winEl, winRect, winTop, minWidth))
-                : (FindOmniboxUia(winEl, winRect, winTop, minWidth) ?? FindOmniboxMsaa(hWnd, msaaHint, winTop, minWidth));
-            if (box != null) return box;
             Thread.Sleep(40);
         }
         return null;
     }
 
     static string ReadOmniboxValue(OmniboxInfo box) {
-        if (box == null) return string.Empty;
-        if (box.UiaEl != null) {
-            try {
-                object pat;
-                if (box.UiaEl.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) {
-                    return ((ValuePattern)pat).Current.Value ?? string.Empty;
+        try {
+            if (box.UiaEl != null) {
+                object pattern;
+                if (box.UiaEl.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) {
+                    return ((ValuePattern)pattern).Current.Value ?? string.Empty;
                 }
-            } catch {}
-        }
-        if (box.MsaaEl != null) {
-            return SafeMsaaValue(box.MsaaEl);
-        }
+            } else {
+                return box.MsaaEl.Accessible.get_accValue(box.MsaaEl.ChildId) ?? string.Empty;
+            }
+        } catch {}
         return string.Empty;
     }
 
     static bool ValueMatchesTarget(string actual, string targetUrl) {
-        if (string.IsNullOrEmpty(actual)) return false;
-        if (actual.IndexOf(targetUrl, StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        string stripped = targetUrl.Replace("https://", "").Replace("http://", "");
-        return actual.IndexOf(stripped, StringComparison.OrdinalIgnoreCase) >= 0;
+        if (string.IsNullOrWhiteSpace(actual)) return false;
+        if (string.Equals(actual, targetUrl, StringComparison.Ordinal)) return true;
+
+        Uri expected;
+        if (!Uri.TryCreate(targetUrl, UriKind.Absolute, out expected) ||
+            (expected.Scheme != Uri.UriSchemeHttps && expected.Scheme != Uri.UriSchemeHttp)) return false;
+
+        // 地址栏可能省略协议，使用目标协议恢复后再比较整个 URL。
+        actual = actual.Trim();
+        if (!actual.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !actual.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
+            actual = expected.Scheme + "://" + actual;
+        }
+        Uri parsed;
+        return Uri.TryCreate(actual, UriKind.Absolute, out parsed) &&
+            string.Equals(parsed.AbsoluteUri, expected.AbsoluteUri, StringComparison.Ordinal);
+    }
+
+    static bool OmniboxHasFocus(IntPtr hWnd, OmniboxInfo box) {
+        if (GetForegroundWindow() != hWnd) return false;
+        try {
+            if (box.UiaEl != null) {
+                return box.UiaEl.Current.HasKeyboardFocus && box.UiaEl.Current.IsEnabled &&
+                    !box.UiaEl.Current.IsOffscreen && !box.UiaEl.Current.BoundingRectangle.IsEmpty;
+            }
+            int state = box.MsaaEl.ReadState();
+            int unavailable = STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN;
+            return (state & (STATE_SYSTEM_FOCUSED | unavailable)) == STATE_SYSTEM_FOCUSED &&
+                !box.MsaaEl.ReadBounds().IsEmpty;
+        } catch {
+            return false;
+        }
+    }
+
+    static bool FocusOmnibox(IntPtr hWnd, OmniboxInfo box) {
+        if (GetForegroundWindow() != hWnd) return false;
+        if (OmniboxHasFocus(hWnd, box)) return true;
+
+        try {
+            if (box.UiaEl != null) {
+                box.UiaEl.SetFocus();
+            } else {
+                box.MsaaEl.Accessible.accSelect(SELFLAG_TAKEFOCUS, box.MsaaEl.ChildId);
+            }
+        } catch {
+            return false;
+        }
+
+        Stopwatch timer = Stopwatch.StartNew();
+        while (timer.ElapsedMilliseconds < 500 && GetForegroundWindow() == hWnd) {
+            if (OmniboxHasFocus(hWnd, box)) return true;
+            Thread.Sleep(25);
+        }
+        return false;
+    }
+
+    static bool TrySubmitUrl(IntPtr hWnd, OmniboxInfo box, string targetUrl, out string detail) {
+        detail = "未能确认视频号窗口和地址栏焦点";
+        if (!FocusOmnibox(hWnd, box)) return false;
+
+        string backupClip = BackupClipboardText();
+        if (!OmniboxHasFocus(hWnd, box)) return false;
+        detail = "无法写入目标网址到剪贴板";
+        if (!SetClipboardText(hWnd, targetUrl)) return false;
+
+        try {
+            detail = "输入目标网址前视频号地址栏失去焦点";
+            if (!OmniboxHasFocus(hWnd, box)) return false;
+            SendKeyCombo(VK_CONTROL, VK_A);
+            if (!OmniboxHasFocus(hWnd, box)) return false;
+            SendKeyCombo(VK_CONTROL, VK_V);
+
+            detail = "地址栏内容与目标网址不匹配，或提交前焦点发生变化";
+            Stopwatch timer = Stopwatch.StartNew();
+            while (timer.ElapsedMilliseconds < 700 && OmniboxHasFocus(hWnd, box)) {
+                if (ValueMatchesTarget(ReadOmniboxValue(box), targetUrl) && OmniboxHasFocus(hWnd, box)) {
+                    SendEnterKey();
+                    detail = "";
+                    return true;
+                }
+                Thread.Sleep(25);
+            }
+            return false;
+        } finally {
+            if (backupClip != null && BackupClipboardText() == targetUrl) SetClipboardText(hWnd, backupClip);
+        }
     }
 
     // 退出并输出标准化 JSON 结果（保证即使异常也绝对输出合法 JSON）
@@ -584,55 +745,34 @@ public class SphSearch {
         }
     }
 
-    // 原生剪贴板写入
-    static void SetClipboardText(string text) {
-        if (text == null) return;
+    // 写入失败时终止输入，避免把原有剪贴板内容粘贴到地址栏。
+    static bool SetClipboardText(IntPtr hWnd, string text) {
         for (int retry = 0; retry < 5; retry++) {
-            if (OpenClipboard(IntPtr.Zero)) {
-                EmptyClipboard();
-                byte[] bytes = Encoding.Unicode.GetBytes(text + "\0");
-                IntPtr hGlobal = GlobalAlloc(0x0002, (UIntPtr)bytes.Length);
-                IntPtr target = GlobalLock(hGlobal);
-                Marshal.Copy(bytes, 0, target, bytes.Length);
-                GlobalUnlock(hGlobal);
-                SetClipboardData(CF_UNICODETEXT, hGlobal);
-                CloseClipboard();
-                return;
+            if (OpenClipboard(hWnd)) {
+                IntPtr hGlobal = IntPtr.Zero;
+                try {
+                    byte[] bytes = Encoding.Unicode.GetBytes(text + "\0");
+                    hGlobal = GlobalAlloc(0x0002, (UIntPtr)bytes.Length);
+                    if (hGlobal == IntPtr.Zero) return false;
+                    IntPtr target = GlobalLock(hGlobal);
+                    if (target == IntPtr.Zero) return false;
+                    try {
+                        Marshal.Copy(bytes, 0, target, bytes.Length);
+                    } finally {
+                        GlobalUnlock(hGlobal);
+                    }
+
+                    if (!EmptyClipboard() || SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero) return false;
+                    hGlobal = IntPtr.Zero; // 所有权已转移到系统剪贴板。
+                    return true;
+                } finally {
+                    if (hGlobal != IntPtr.Zero) GlobalFree(hGlobal);
+                    CloseClipboard();
+                }
             }
             Thread.Sleep(50);
         }
-    }
-
-    static IntPtr MakeLParam(int x, int y) {
-        return (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
-    }
-
-    // 无鼠标窗口消息点击 (PostMessage)
-    static bool PostMessageClick(IntPtr hWnd, int screenX, int screenY) {
-        POINT pt = new POINT { X = screenX, Y = screenY };
-        if (!ScreenToClient(hWnd, ref pt)) return false;
-        IntPtr lParam = MakeLParam(pt.X, pt.Y);
-        PostMessage(hWnd, WM_MOUSEMOVE, IntPtr.Zero, lParam);
-        Thread.Sleep(20);
-        PostMessage(hWnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lParam);
-        Thread.Sleep(30);
-        PostMessage(hWnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
-        return true;
-    }
-
-    // 物理鼠标点击兜底（点击后瞬时复原用户原光标位置）
-    static void Click(int x, int y) {
-        POINT orig;
-        bool hasOrig = GetCursorPos(out orig);
-        SetCursorPos(x, y);
-        Thread.Sleep(40);
-        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
-        Thread.Sleep(40);
-        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-        Thread.Sleep(30);
-        if (hasOrig) {
-            SetCursorPos(orig.X, orig.Y);
-        }
+        return false;
     }
 
     static void SendKeyCombo(byte modVk, byte keyVk) {
@@ -728,6 +868,45 @@ public class SphSearch {
         return list;
     }
 
+    static bool IsVideoWindow(AutomationElement winEl) {
+        try {
+            var videoName = new OrCondition(
+                new PropertyCondition(AutomationElement.NameProperty, "视频号"),
+                new PropertyCondition(AutomationElement.NameProperty, "WeChat Channels", PropertyConditionFlags.IgnoreCase));
+            if (winEl.FindFirst(TreeScope.Element, videoName) != null) return true;
+
+            var visibleVideoPage = new AndCondition(videoName,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                new PropertyCondition(AutomationElement.IsOffscreenProperty, false));
+            Rect winBounds = SafeGetBoundingRectangle(winEl);
+            foreach (AutomationElement page in winEl.FindAll(TreeScope.Descendants, visibleVideoPage)) {
+                Rect bounds = SafeGetBoundingRectangle(page);
+                if (!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0 && winBounds.Contains(bounds)) return true;
+            }
+        } catch {}
+        return false;
+    }
+
+    static IntPtr SelectVideoWindow(List<IntPtr> before, List<IntPtr> current, bool allowReuse) {
+        var opened = new List<IntPtr>();
+        foreach (IntPtr hWnd in current) {
+            if (!before.Contains(hWnd)) opened.Add(hWnd);
+        }
+
+        List<IntPtr> candidates = opened.Count > 0 ? opened : current;
+        if (opened.Count == 0 && !allowReuse) return IntPtr.Zero;
+
+        IntPtr selected = IntPtr.Zero;
+        foreach (IntPtr hWnd in candidates) {
+            try {
+                if (!IsVideoWindow(AutomationElement.FromHandle(hWnd))) continue;
+                if (selected != IntPtr.Zero) return IntPtr.Zero;
+                selected = hWnd;
+            } catch (ElementNotAvailableException) {}
+        }
+        return selected;
+    }
+
     // 静默底层协议唤醒 (零物理按键模拟，双通道系统级派发)
     static void LaunchProtocolSilent(string protocolUrl) {
         try {
@@ -752,7 +931,7 @@ public class SphSearch {
     }
 
     // 单次调起与导航尝试
-    static bool ExecuteAttempt(string targetUrl, string expectedPath, IntPtr hDesk, int attempt,
+    static bool ExecuteAttempt(string targetUrl, string expectedPath, IntPtr hDesk,
         out int errCode, out string errCodeName, out int errStep, out string errMsg, out string errDetail) {
 
         errCode = 0;
@@ -786,18 +965,8 @@ public class SphSearch {
         for (int i = 0; i < 20; i++) {
             Thread.Sleep(300);
             var currentWindows = SnapshotVideoWindows(hDesk);
-            foreach (var h in currentWindows) {
-                if (!beforeWindows.Contains(h)) {
-                    hVideoWin = h;
-                    break;
-                }
-            }
+            hVideoWin = SelectVideoWindow(beforeWindows, currentWindows, i >= 5);
             if (hVideoWin != IntPtr.Zero) break;
-
-            if (currentWindows.Count > 0 && i >= 5) {
-                hVideoWin = currentWindows[0];
-                break;
-            }
 
             if (i == 6) {
                 LaunchProtocolSilent("weixin://launchfinder");
@@ -809,7 +978,7 @@ public class SphSearch {
             errCode = CODE_WINDOW_NOT_FOUND;
             errCodeName = "WINDOW_NOT_FOUND";
             errStep = 1;
-            errDetail = "等待 6 秒未发现匹配的 WeChatAppEx 窗口";
+            errDetail = "未能唯一确认带有视频号页面的 WeChatAppEx 窗口";
             return false;
         }
 
@@ -823,141 +992,78 @@ public class SphSearch {
         Thread.Sleep(150);
 
         // ====================================================
-        // [步骤 2] 极速单次扫描标题栏，无鼠标优先展开搜索栏（失败自动降级物理点击）
+        // [步骤 2] 唯一确认并展开标题栏地址栏
         // ====================================================
         AutomationElement winEl = null;
         try {
             winEl = AutomationElement.FromHandle(hVideoWin);
-        } catch (Exception ex) {
-            errMsg = "无法从句柄获取视频号自动化元素: " + ex.Message;
+        } catch (ElementNotAvailableException) {}
+        if (winEl == null || !IsVideoWindow(winEl)) {
+            errMsg = "视频号窗口已不可用或页面已切换";
             errCode = CODE_WINDOW_NOT_FOUND;
             errCodeName = "WINDOW_NOT_FOUND";
             errStep = 1;
             return false;
         }
 
-        var winRect = SafeGetBoundingRectangle(winEl);
-        int winTop = winRect.IsEmpty ? 0 : (int)winRect.Top;
-
+        Rect winRect = SafeGetBoundingRectangle(winEl);
         OmniboxInfo omni;
         SearchBtnInfo searchBtn;
-        ScanTopBarOnce(hVideoWin, winEl, winRect, winTop, out omni, out searchBtn);
+        ScanTopBarOnce(hVideoWin, winEl, winRect, winRect.IsEmpty ? 0 : (int)winRect.Top, out omni, out searchBtn);
 
-        if (omni != null) {
-            LogInfo("Step2", "搜索栏已处于展开就绪状态，跳过点击");
-        } else {
+        errCode = CODE_SEARCH_BTN_NOT_FOUND;
+        errCodeName = "SEARCH_BTN_NOT_FOUND";
+        errStep = 2;
+        if (omni == null) {
             if (searchBtn == null) {
-                errMsg = "未能通过结构特征定位到搜索按钮";
-                errCode = CODE_SEARCH_BTN_NOT_FOUND;
-                errCodeName = "SEARCH_BTN_NOT_FOUND";
-                errStep = 2;
-                errDetail = "标题栏未匹配到 UIA2 LocationBarView/最小化相邻元素，也未匹配到 MSAA 多标签栏搜索按钮";
+                errMsg = "未能唯一定位标题栏搜索按钮";
+                errDetail = "未找到可确认的地址栏按钮，或多个候选中无法唯一辨认放大镜图标";
                 return false;
             }
 
-            bool preferMsaa = searchBtn.MsaaEl != null;
-            LogInfo("Step2", string.Format("定位到搜索按钮 [{0}]: Center=({1},{2})", searchBtn.Source, searchBtn.Cx, searchBtn.Cy));
-
-            // 方案 2-1: 无障碍原生动作 (InvokePattern / accDoDefaultAction) [无鼠标]
-            bool a11yTried = false;
+            LogInfo("Step2", "定位到搜索按钮 [" + searchBtn.Source + "]");
             try {
-                if (searchBtn.UiaEl != null) {
-                    object pat;
-                    if (searchBtn.UiaEl.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
-                        a11yTried = true;
-                        ((InvokePattern)pat).Invoke();
+                if (searchBtn.UiaAction != null) {
+                    if (!searchBtn.IconBounds.IsEmpty && (GetForegroundWindow() != hVideoWin ||
+                        searchBtn.UiaEl.Current.BoundingRectangle != searchBtn.IconBounds)) {
+                        errMsg = "核对图标后窗口布局或焦点已变化";
+                        return false;
                     }
-                } else if (searchBtn.MsaaEl != null) {
-                    a11yTried = true;
-                    searchBtn.MsaaEl.accDoDefaultAction(0);
+                    searchBtn.UiaAction.Invoke();
+                } else {
+                    searchBtn.MsaaEl.Accessible.accDoDefaultAction(searchBtn.MsaaEl.ChildId);
                 }
-            } catch {}
-
-            if (a11yTried) {
-                omni = WaitForOmnibox(hVideoWin, winEl, winRect, winTop, 50, 400, preferMsaa, searchBtn.MsaaEl);
-                if (omni != null) {
-                    LogInfo("Step2", "展开搜索栏成功 [A11Y无鼠标]");
-                }
+            } catch (ElementNotAvailableException) {
+                errMsg = "搜索按钮在触发前已失效";
+                return false;
+            } catch (Exception ex) {
+                // 部分提供程序会在收到动作后抛出异常，继续观察地址栏状态，避免触发第二次。
+                LogWarn("Step2", "搜索按钮动作未确认: " + ex.Message);
             }
 
-            // 方案 2-2: PostMessage 窗口消息虚拟点击 [无鼠标]
-            if (omni == null) {
-                PostMessageClick(hVideoWin, searchBtn.Cx, searchBtn.Cy);
-                omni = WaitForOmnibox(hVideoWin, winEl, winRect, winTop, 50, 500, preferMsaa, searchBtn.MsaaEl);
-                if (omni != null) {
-                    LogInfo("Step2", "展开搜索栏成功 [PostMessage无鼠标]");
-                }
-            }
-
-            // 方案 2-3: 兜底 - 物理鼠标点击（含光标瞬时复原）
-            if (omni == null) {
-                LogInfo("Step2", string.Format("无鼠标方案未生效，降级物理点击兜底: Center=({0},{1})", searchBtn.Cx, searchBtn.Cy));
-                Click(searchBtn.Cx, searchBtn.Cy);
-                omni = WaitForOmnibox(hVideoWin, winEl, winRect, winTop, 50, 2500, preferMsaa, searchBtn.MsaaEl);
-            }
+            omni = WaitForOmnibox(hVideoWin, winEl, searchBtn.MsaaEl != null, 2500);
+        } else {
+            LogInfo("Step2", "地址栏已展开");
         }
 
         // ====================================================
-        // [步骤 3] 聚焦输入框，原生粘贴指定链接并回车（无鼠标优先 -> 物理点击兜底）
+        // [步骤 3] 确认地址栏焦点，读回网址后提交
         // ====================================================
+        errCode = CODE_OMNIBOX_NOT_FOUND;
+        errCodeName = "OMNIBOX_NOT_FOUND";
+        errStep = 3;
         if (omni == null) {
-            omni = WaitForOmnibox(hVideoWin, winEl, winRect, winTop, 50, 1500, false, null);
-        }
-
-        if (omni == null) {
-            errMsg = "未能在点击后捕获到展开的输入框 (OmniboxViewViews / MSAA 地址和搜索栏)";
-            errCode = CODE_OMNIBOX_NOT_FOUND;
-            errCodeName = "OMNIBOX_NOT_FOUND";
-            errStep = 3;
-            errDetail = "展开动画超时或输入框未渲染";
+            errMsg = "未能确认标题栏地址栏已展开";
+            errDetail = "搜索按钮触发后未找到可聚焦的地址栏";
             return false;
         }
 
-        LogInfo("Step3", string.Format("定位到输入框 [{0}]: Click=({1},{2})", omni.Source, omni.Cx, omni.Cy));
-        string backupClip = BackupClipboardText();
-
-        try {
-            // 方案 3-1: PostMessage 虚拟点击聚焦 + 原生 Ctrl+A / Ctrl+V 粘贴 + 动态短轮询读回校验 + 单次回车 [无鼠标]
-            PostMessageClick(hVideoWin, omni.Cx, omni.Cy);
-            Thread.Sleep(50);
-            SetClipboardText(targetUrl);
-            SendKeyCombo(VK_CONTROL, VK_A);
-            Thread.Sleep(20);
-            SendKeyCombo(VK_CONTROL, VK_V);
-
-            bool pasteVerified = false;
-            Stopwatch pasteSw = Stopwatch.StartNew();
-            while (pasteSw.ElapsedMilliseconds < 260) {
-                Thread.Sleep(25);
-                string actual = ReadOmniboxValue(omni);
-                if (ValueMatchesTarget(actual, targetUrl)) {
-                    pasteVerified = true;
-                    break;
-                }
-            }
-
-            if (pasteVerified) {
-                LogInfo("Step3", "聚焦并粘贴目标链接成功 [PostMessage无鼠标]: " + targetUrl);
-                SendEnterKey();
-            } else {
-                // 方案 3-2: 兜底 - 物理点击聚焦（含光标复原）+ 原生粘贴 + 单次回车
-                LogWarn("Step3", "PostMessage 聚焦粘贴未通过读回校验，降级物理点击聚焦兜底...");
-                Click(omni.Cx, omni.Cy);
-                Thread.Sleep(60);
-                SetClipboardText(targetUrl);
-                SendKeyCombo(VK_CONTROL, VK_A);
-                Thread.Sleep(25);
-                SendKeyCombo(VK_CONTROL, VK_V);
-                Thread.Sleep(150);
-                LogInfo("Step3", "聚焦并粘贴目标链接成功 [物理点击兜底]: " + targetUrl);
-                SendEnterKey();
-            }
-        } finally {
-            if (backupClip != null) {
-                Thread.Sleep(100);
-                SetClipboardText(backupClip);
-            }
+        LogInfo("Step3", "定位到地址栏 [" + omni.Source + "]");
+        if (!TrySubmitUrl(hVideoWin, omni, targetUrl, out errDetail)) {
+            errMsg = "未能安全提交目标网址";
+            return false;
         }
+        LogInfo("Step3", "地址栏网址已校验并提交");
 
         // 如果显式传入了 --url 打开具体链接，完成回车输入后即视为成功打开，跳过步骤 4 的代理连接校验
         if (g_HasExplicitUrl) {
@@ -988,12 +1094,6 @@ public class SphSearch {
                             clientReady = true;
                             LogInfo("Step4", string.Format("clientCount={0} 验证成功 (第 {1} 秒)", cnt, s));
                             break;
-                        } else {
-                            if (s == 3) {
-                                keybd_event(VK_RETURN, 0, 0, UIntPtr.Zero);
-                                Thread.Sleep(50);
-                                keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-                            }
                         }
                     }
                 }
@@ -1060,13 +1160,15 @@ public class SphSearch {
             string lastCodeName = "";
             int lastStep = 0;
 
+            int attempts = 0;
             for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                attempts = attempt;
                 if (attempt > 1) {
                     LogInfo("Retry", string.Format("=== 开始第 {0}/{1} 次重试 ===", attempt, MAX_ATTEMPTS));
                 }
 
                 try {
-                    bool ok = ExecuteAttempt(targetUrl, expectedPath, hDesk, attempt, out lastCode, out lastCodeName, out lastStep, out lastErrorMsg, out lastDetail);
+                    bool ok = ExecuteAttempt(targetUrl, expectedPath, hDesk, out lastCode, out lastCodeName, out lastStep, out lastErrorMsg, out lastDetail);
                     if (ok) {
                         return;
                     }
@@ -1079,15 +1181,19 @@ public class SphSearch {
                     LogWarn("Retry", string.Format("第 {0}/{1} 次尝试出现异常: {2}", attempt, MAX_ATTEMPTS, lastErrorMsg));
                 }
 
+                // 已开始地址栏交互时，重跑整套流程可能重复打开或提交。
+                if (lastCode == CODE_OMNIBOX_NOT_FOUND || lastCode == CODE_CLIENT_CONNECT_TIMEOUT) break;
                 if (attempt < MAX_ATTEMPTS) {
                     LogInfo("Retry", string.Format("第 {0} 次尝试未成功 ({1})，等待 1.5 秒后重试...", attempt, lastErrorMsg));
                     Thread.Sleep(1500);
                 }
             }
 
-            // 3 次尝试均失败，输出最后一次失败原因
-            LogError("Main", lastCodeName ?? "LAUNCH_RETRY_EXHAUSTED", lastCode != 0 ? lastCode : CODE_CLIENT_CONNECT_TIMEOUT, "3次重试均未成功: " + lastErrorMsg);
-            ExitWithResult(false, lastCode != 0 ? lastCode : CODE_CLIENT_CONNECT_TIMEOUT, lastCodeName ?? "LAUNCH_RETRY_EXHAUSTED", lastStep, "视频号调起失败 (已重试3次): " + lastErrorMsg, lastDetail);
+            string failure = string.Format("视频号调起失败 (尝试 {0} 次): {1}", attempts, lastErrorMsg);
+            int code = lastCode != 0 ? lastCode : CODE_CLIENT_CONNECT_TIMEOUT;
+            string errorName = lastCodeName ?? "LAUNCH_RETRY_EXHAUSTED";
+            LogError("Main", errorName, code, failure);
+            ExitWithResult(false, code, errorName, lastStep, failure, lastDetail);
         } finally {
             try { CloseDesktop(hDesk); } catch {}
         }

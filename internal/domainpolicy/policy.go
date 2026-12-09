@@ -3,8 +3,14 @@ package domainpolicy
 import (
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 )
+
+var liteAppSDKPattern = regexp.MustCompile(`^/t/wx_fed/cdn_libs/res/libpag/[^/]+/libpag(?:\.min)?\.js$`)
+
+const LiteAppAssetPrefix = "/__assets/wxchannels/liteapp/"
+const LiteAppOrigin = "https://liteapp.weixin.qq.com"
 
 // NormalizeHost 统一处理域名、带端口的地址及 IPv6 字面量。
 func NormalizeHost(raw string) string {
@@ -48,7 +54,16 @@ func IsTargetHost(host string) bool {
 }
 
 func AllowsChannelAPI(host string) bool {
-	return IsLocalHost(host) || IsChannelPageHost(host)
+	normalized := NormalizeHost(host)
+	return IsLocalHost(normalized) || IsChannelPageHost(normalized) || normalized == "res.wx.qq.com"
+}
+
+func IsLiteAppSDKResource(host, path string) bool {
+	return NormalizeHost(host) == "res.wx.qq.com" && liteAppSDKPattern.MatchString(path)
+}
+
+func IsLiteAppAssetPath(host, path string) bool {
+	return NormalizeHost(host) == "res.wx.qq.com" && strings.HasPrefix(path, LiteAppAssetPrefix)
 }
 
 func IsChannelPage(host, path string) bool {
@@ -66,7 +81,8 @@ func IsJavaScriptResource(host, path string) bool {
 		return false
 	}
 	return IsChannelPageHost(host) ||
-		(NormalizeHost(host) == "res.wx.qq.com" && strings.HasPrefix(path, "/t/wx_fed/finder/"))
+		(NormalizeHost(host) == "res.wx.qq.com" && strings.Contains(path, "/t/wx_fed/finder/web/web-finder/res/js/virtual_svg-icons-register")) ||
+		IsLiteAppSDKResource(host, path)
 }
 
 func MayRewrite(host, path string) bool {

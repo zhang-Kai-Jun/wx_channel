@@ -15,9 +15,9 @@ type ProxySettings struct {
 
 func (p ProxySettings) WithDefaults() ProxySettings {
 	if p.Device == "" {
-		p.Device = "Wi-Fi" // 默认使用 Wi-Fi 设备
+		p.Device = "Wi-Fi" // 默认回退使用 Wi-Fi
 		device, err := getNetworkInterfaces()
-		if err == nil {
+		if err == nil && device != nil && device.Port != "" {
 			p.Device = device.Port
 		}
 	}
@@ -25,7 +25,7 @@ func (p ProxySettings) WithDefaults() ProxySettings {
 		p.Hostname = "127.0.0.1"
 	}
 	if p.Port == "" {
-		p.Port = "2023"
+		p.Port = "2025"
 	}
 	return p
 }
@@ -36,79 +36,263 @@ type HardwarePort struct {
 	Interface string
 }
 
+type networkProxyInfo struct {
+	Enabled bool
+	Server  string
+	Port    string
+}
+
+// MacOSProxySnapshot 记录开启本地代理前的系统 HTTP/HTTPS 代理状态，退出时用于无损还原。
+type MacOSProxySnapshot struct {
+	Device string
+	Web    networkProxyInfo
+	Secure networkProxyInfo
+}
+
+// CaptureProxySnapshotInMacOS 捕获指定网络服务当前的 HTTP/HTTPS 代理配置。
+func CaptureProxySnapshotInMacOS(device string) (*MacOSProxySnapshot, error) {
+	settings := (ProxySettings{Device: device}).WithDefaults()
+	webInfo, err := readNetworkProxy(settings.Device, false)
+	if err != nil {
+		return nil, err
+	}
+	secureInfo, err := readNetworkProxy(settings.Device, true)
+	if err != nil {
+		return nil, err
+	}
+	return &MacOSProxySnapshot{
+		Device: settings.Device,
+		Web:    *webInfo,
+		Secure: *secureInfo,
+	}, nil
+}
+
+// RestoreProxySnapshotInMacOS 仅当当前系统代理仍指向 expected 时，无损还原为启动前的代理状态。
+func RestoreProxySnapshotInMacOS(snap *MacOSProxySnapshot, expected ProxySettings) error {
+	expected = expected.WithDefaults()
+	if snap == nil {
+		_, err := DisableProxyIfMatchesInMacOS(expected)
+		return err
+	}
+	device := snap.Device
+	if device == "" {
+		device = expected.Device
+	}
+	curWeb, err := readNetworkProxy(device, false)
+	if err == nil && curWeb.Enabled && strings.EqualFold(curWeb.Server, expected.Hostname) && curWeb.Port == expected.Port {
+		if snap.Web.Enabled && snap.Web.Server != "" && snap.Web.Port != "" &&
+			!(strings.EqualFold(snap.Web.Server, expected.Hostname) && snap.Web.Port == expected.Port) {
+			_ = exec.Command("networksetup", "-setwebproxy", device, snap.Web.Server, snap.Web.Port).Run()
+		} else {
+			_ = exec.Command("networksetup", "-setwebproxystate", device, "off").Run()
+		}
+	}
+	curSecure, err := readNetworkProxy(device, true)
+	if err == nil && curSecure.Enabled && strings.EqualFold(curSecure.Server, expected.Hostname) && curSecure.Port == expected.Port {
+		if snap.Secure.Enabled && snap.Secure.Server != "" && snap.Secure.Port != "" &&
+			!(strings.EqualFold(snap.Secure.Server, expected.Hostname) && snap.Secure.Port == expected.Port) {
+			_ = exec.Command("networksetup", "-setsecurewebproxy", device, snap.Secure.Server, snap.Secure.Port).Run()
+		} else {
+			_ = exec.Command("networksetup", "-setsecurewebproxystate", device, "off").Run()
+		}
+	}
+	return nil
+}
+
+var serviceUUIDRe = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+
+const (
+	globalIPv4Key = "State:/Network/Global/IPv4"
+	globalIPv6Key = "State:/Network/Global/IPv6"
+)
+
 func EnableProxyInMacOS(args ProxySettings) error {
 	args = args.WithDefaults()
 	cmd1 := exec.Command("networksetup", "-setwebproxy", args.Device, args.Hostname, args.Port)
-	_, err1 := cmd1.Output()
-	if err1 != nil {
-		return fmt.Errorf("设置 HTTP 代理失败，%v", err1.Error())
+	if output, err := cmd1.CombinedOutput(); err != nil {
+		return fmt.Errorf("设置 HTTP 代理失败 (%s): %v %s", args.Device, err, strings.TrimSpace(string(output)))
 	}
 	cmd2 := exec.Command("networksetup", "-setsecurewebproxy", args.Device, args.Hostname, args.Port)
-	output, err2 := cmd2.Output()
-	if err2 != nil {
-		return fmt.Errorf("设置 HTTPS 代理失败，%v", output)
+	if output, err := cmd2.CombinedOutput(); err != nil {
+		return fmt.Errorf("设置 HTTPS 代理失败 (%s): %v %s", args.Device, err, strings.TrimSpace(string(output)))
 	}
+	_ = ensureLoopbackBypassInMacOS(args.Device)
 	return nil
 }
 
 func DisableProxyInMacOS(args ProxySettings) error {
 	args = args.WithDefaults()
 	cmd1 := exec.Command("networksetup", "-setwebproxystate", args.Device, "off")
-	_, err1 := cmd1.Output()
-	if err1 != nil {
-		return fmt.Errorf("禁用 HTTP 代理失败，%v", err1.Error())
+	if output, err := cmd1.CombinedOutput(); err != nil {
+		return fmt.Errorf("禁用 HTTP 代理失败 (%s): %v %s", args.Device, err, strings.TrimSpace(string(output)))
 	}
 	cmd2 := exec.Command("networksetup", "-setsecurewebproxystate", args.Device, "off")
-	_, err2 := cmd2.Output()
-	if err2 != nil {
-		return fmt.Errorf("禁用 HTTPS 代理失败，%v", err2.Error())
+	if output, err := cmd2.CombinedOutput(); err != nil {
+		return fmt.Errorf("禁用 HTTPS 代理失败 (%s): %v %s", args.Device, err, strings.TrimSpace(string(output)))
 	}
 	return nil
 }
 
-func getNetworkInterfaces() (*HardwarePort, error) {
-	// 获取所有硬件端口信息
-	cmd := exec.Command("networksetup", "-listallhardwareports")
+// DisableProxyIfMatchesInMacOS 仅当当前系统代理指向指定主机和端口时才关闭，避免误关用户原有代理。
+func DisableProxyIfMatchesInMacOS(args ProxySettings) (bool, error) {
+	args = args.WithDefaults()
+	cur, err := fetchCurrentProxyInMacOS(args)
+	if err != nil {
+		return false, err
+	}
+	if cur == nil {
+		return false, nil
+	}
+	if !strings.EqualFold(cur.Hostname, args.Hostname) || cur.Port != args.Port {
+		return false, nil
+	}
+	if err := DisableProxyInMacOS(args); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ProxyTargetDescriptionInMacOS 返回将要写入系统代理的主网络服务名及降级告警。
+func ProxyTargetDescriptionInMacOS(configured string) (string, string) {
+	if strings.TrimSpace(configured) != "" {
+		return strings.TrimSpace(configured), ""
+	}
+	port, err := getNetworkInterfaces()
+	if err != nil || port == nil || port.Port == "" {
+		return "Wi-Fi", fmt.Sprintf("未能自动识别主网络服务 (%v)，已回退为 Wi-Fi；如使用 VPN 且按钮未生效，请检查 networksetup -listallnetworkservices", err)
+	}
+	return port.Port, ""
+}
+
+func fetchCurrentProxyInMacOS(args ProxySettings) (*ProxySettings, error) {
+	device := args.Device
+	if device == "" {
+		if port, err := getNetworkInterfaces(); err == nil && port != nil {
+			device = port.Port
+		}
+	}
+	if device == "" {
+		device = "Wi-Fi"
+	}
+	for _, secure := range []bool{false, true} {
+		info, err := readNetworkProxy(device, secure)
+		if err != nil {
+			return nil, err
+		}
+		if info.Enabled && info.Server != "" && info.Port != "" {
+			return &ProxySettings{
+				Device:   device,
+				Hostname: info.Server,
+				Port:     info.Port,
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
+func readNetworkProxy(device string, secure bool) (*networkProxyInfo, error) {
+	command := "-getwebproxy"
+	if secure {
+		command = "-getsecurewebproxy"
+	}
+	output, err := exec.Command("networksetup", command, device).Output()
+	if err != nil {
+		return nil, fmt.Errorf("读取系统代理失败: %w", err)
+	}
+	info := &networkProxyInfo{}
+	for _, line := range strings.Split(string(output), "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(parts[0]))
+		value := strings.TrimSpace(parts[1])
+		switch key {
+		case "enabled":
+			info.Enabled = strings.EqualFold(value, "yes")
+		case "server":
+			info.Server = value
+		case "port":
+			info.Port = value
+		}
+	}
+	return info, nil
+}
+
+func ensureLoopbackBypassInMacOS(device string) error {
+	output, err := exec.Command("networksetup", "-getproxybypassdomains", device).Output()
+	if err != nil {
+		return err
+	}
+	existing := make([]string, 0, 8)
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(output), "\n") {
+		entry := strings.TrimSpace(line)
+		if entry == "" || strings.HasPrefix(entry, "There aren't any") {
+			continue
+		}
+		lower := strings.ToLower(entry)
+		if !seen[lower] {
+			seen[lower] = true
+			existing = append(existing, entry)
+		}
+	}
+	changed := false
+	for _, required := range []string{"127.0.0.1", "localhost", "::1"} {
+		if !seen[required] {
+			seen[required] = true
+			existing = append(existing, required)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	args := append([]string{"-setproxybypassdomains", device}, existing...)
+	return exec.Command("networksetup", args...).Run()
+}
+
+func scutilField(key string, field string) (string, error) {
+	cmd := exec.Command("scutil")
+	cmd.Stdin = strings.NewReader("show " + key + "\n")
 	output, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("执行 networksetup 命令失败: %v", err)
+		return "", fmt.Errorf("执行 scutil show %s 失败: %w", key, err)
 	}
-	// 解析硬件端口信息
-	var ports []HardwarePort
-	lines := strings.Split(string(output), "\n")
+	for _, line := range strings.Split(string(output), "\n") {
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		if strings.TrimSpace(parts[0]) == field {
+			return strings.TrimSpace(parts[1]), nil
+		}
+	}
+	return "", nil
+}
 
-	var cur_port HardwarePort
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Hardware Port:") {
-			if cur_port.Port != "" {
-				ports = append(ports, cur_port)
-			}
-			cur_port = HardwarePort{}
-			cur_port.Port = strings.TrimPrefix(line, "Hardware Port: ")
-		} else if strings.HasPrefix(line, "Device:") {
-			cur_port.Device = strings.TrimPrefix(line, "Device: ")
+// getNetworkInterfaces 通过 scutil 查询当前生效的主网络服务（兼容物理网卡和 VPN utun）。
+func getNetworkInterfaces() (*HardwarePort, error) {
+	for _, globalKey := range []string{globalIPv4Key, globalIPv6Key} {
+		uuid, err := scutilField(globalKey, "PrimaryService")
+		if err != nil {
+			return nil, err
 		}
-	}
-	if cur_port.Port != "" {
-		ports = append(ports, cur_port)
-	}
-	// 获取网络接口信息
-	cmd = exec.Command("scutil", "--nwi")
-	output, err = cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("执行 scutil 命令失败: %v", err)
-	}
-	// 使用正则解析接口信息
-	re := regexp.MustCompile(`Network interfaces{0,1}: ([0-9a-zA-Z]{1,})`)
-	matches := re.FindStringSubmatch(string(output))
-	// 将接口信息与硬件端口匹配
-	if len(matches) >= 2 {
-		for i := range ports {
-			if ports[i].Device == matches[1] {
-				return &ports[i], nil
-			}
+		if uuid == "" {
+			continue
 		}
+		if !serviceUUIDRe.MatchString(uuid) {
+			return nil, fmt.Errorf("主网络服务标识格式异常: %q", uuid)
+		}
+		name, err := scutilField("Setup:/Network/Service/"+uuid, "UserDefinedName")
+		if err != nil {
+			return nil, err
+		}
+		if name == "" {
+			return nil, fmt.Errorf("主网络服务 %s 没有名称", uuid)
+		}
+		iface, _ := scutilField(globalKey, "PrimaryInterface")
+		return &HardwarePort{Port: name, Device: iface, Interface: iface}, nil
 	}
-	return nil, fmt.Errorf("未找到硬件端口信息")
+	return nil, fmt.Errorf("未找到主网络服务，当前可能没有活动网络")
 }

@@ -1085,7 +1085,7 @@ window.__wx_api_client = {
             : (window.__wx_cached_cards && window.__wx_cached_cards[body.index]);
           var videoTitle = cachedCard ? _normalizeText(cachedCard.videoTitle || cachedCard.title) : '';
           var cardIndex = body.index || 0;
-          var isProfilePage = window.location.pathname.includes('/pages/profile');
+          var isProfilePage = window.location.pathname.includes('/pages/profile') || window.location.pathname.includes('/pages/lite/profile');
           var profileCards = null;
           if (isProfilePage) {
             // 与 get_video_cards 共用过滤规则，索引始终对应非直播视频。
@@ -2173,7 +2173,7 @@ window.__wx_api_client = {
       if (action === 'scroll_author_to_bottom') {
         console.log('[API客户端] scroll_author_to_bottom 开始执行');
 
-        if (!window.location.pathname.includes('/pages/profile')) {
+        if (!window.location.pathname.includes('/pages/profile') && !window.location.pathname.includes('/pages/lite/profile')) {
           return { success: false, message: '当前不在作者页' };
         }
 

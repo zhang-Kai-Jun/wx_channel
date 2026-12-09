@@ -523,24 +523,23 @@ async function __insert_tools_to_feed_toolbar() {
 
     copyLinkIconWrapper.onclick = function () {
       var u = new URL(window.location.href);
-      // 如果当前是纯 Home 页面且有正在播放的视频 profile，生成指向该视频详情的纯净链接
+      // 如果当前是纯 Home 页面或 LiteApp 页面且有正在播放的视频 profile，生成指向该视频详情的纯净链接
       var currentProfile = window.__wx_channels_store__ && window.__wx_channels_store__.profile;
-      if (u.pathname.includes('/pages/home') && !u.searchParams.get('oid') && currentProfile && currentProfile.id) {
-        var videoUrl = u.origin + '/web/pages/feed?oid=' + encodeURIComponent(currentProfile.id) + '&skipLiteApp=1';
+      var targetOrigin = u.origin === 'https://liteapp.weixin.qq.com' ? 'https://channels.weixin.qq.com' : u.origin;
+      if ((u.pathname.includes('/pages/home') || u.origin === 'https://liteapp.weixin.qq.com') && !u.searchParams.get('oid') && currentProfile && currentProfile.id) {
+        var videoUrl = targetOrigin + '/web/pages/feed?oid=' + encodeURIComponent(currentProfile.id);
         __copy_to_clipboard(videoUrl);
         return;
       }
-      var paramsToKeep = ["oid", "nid", "fromSubPage", "context_id", "eid", "skipLiteApp"];
-      var base = u.origin + u.pathname;
+      var paramsToKeep = ["oid", "nid", "fromSubPage", "context_id", "eid"];
+      var base = targetOrigin + u.pathname;
       var filteredParams = new URLSearchParams();
       paramsToKeep.forEach(function (key) {
         var val = u.searchParams.get(key);
         if (val) filteredParams.set(key, val);
       });
-      if (!filteredParams.has('skipLiteApp')) {
-        filteredParams.set('skipLiteApp', '1');
-      }
-      var trimmedUrl = base + "?" + filteredParams.toString();
+      var qs = filteredParams.toString();
+      var trimmedUrl = qs ? (base + "?" + qs) : base;
       __copy_to_clipboard(trimmedUrl);
     };
 

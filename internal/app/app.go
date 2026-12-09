@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"wx_channel/internal/diagnostics"
 	"wx_channel/internal/domainpolicy"
 	"wx_channel/internal/handlers"
+	"wx_channel/internal/liteapp"
 	"wx_channel/internal/processproxy"
 	"wx_channel/internal/router"
 	"wx_channel/internal/services"
@@ -47,6 +49,8 @@ type App struct {
 	// 处理器
 	APIHandler        *handlers.APIHandler
 	ScriptHandler     *handlers.ScriptHandler
+	LiteAppHandler    *handlers.LiteAppHandler
+	CDNProxyHandler   *handlers.CDNProxyHandler
 	CommentHandler    *handlers.CommentHandler
 	ConsoleAPIHandler *handlers.ConsoleAPIHandler
 	WebSocketHandler  *handlers.WebSocketHandler
@@ -132,7 +136,7 @@ func (app *App) Run() {
 	app.Sunny.SetPort(app.Port)
 
 	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(signalChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(signalChan)
 
 	if err := app.initDataStore(); err != nil {
@@ -180,13 +184,18 @@ func (app *App) Run() {
 		assets.KeepAliveJS,
 		app.Version,
 	)
+	app.ScriptHandler.SetLiteAppRuntimeScript(assets.LiteAppRuntimeJS)
+	app.LiteAppHandler = handlers.NewLiteAppHandler(app.ScriptHandler)
+	app.CDNProxyHandler = handlers.NewCDNProxyHandler(app.ScriptHandler)
 
 	// 初始化拦截器
 	app.requestInterceptors = []router.Interceptor{
+		app.LiteAppHandler,
 		app.StaticFileHandler,
 		app.APIRouter,
 		app.APIHandler,
 		app.CommentHandler,
+		app.CDNProxyHandler,
 	}
 	app.responseInterceptors = []router.Interceptor{
 		app.ScriptHandler,
@@ -227,6 +236,11 @@ func (app *App) Run() {
 		return
 	}
 	defer app.Sunny.Close()
+
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+
+	proxyModeLabel := "进程代理"
 	if os_env == "windows" {
 		changed, err := processproxy.CleanupLegacySystemProxy(app.Port)
 		if err != nil {
@@ -244,7 +258,36 @@ func (app *App) Run() {
 		}
 		defer cleanup()
 		utils.Info("✓ 视频号进程驱动已就绪，仅接管经路径和归属核验的微信 PID")
+	} else if os_env == "darwin" {
+		proxyModeLabel = "系统代理"
+		app.Cfg.ProxyMode = "system"
+		serviceName, warnMsg := proxy.ProxyTargetDescriptionInMacOS("")
+		if warnMsg != "" {
+			utils.Warn("%s", warnMsg)
+		}
+		macProxySettings := proxy.ProxySettings{
+			Device:   serviceName,
+			Hostname: "127.0.0.1",
+			Port:     strconv.Itoa(app.Port),
+		}
+		prevProxySnapshot, snapErr := proxy.CaptureProxySnapshotInMacOS(serviceName)
+		if snapErr != nil {
+			utils.Warn("读取原有 macOS 系统代理状态失败: %v", snapErr)
+		}
+		if err := proxy.EnableProxyInMacOS(macProxySettings); err != nil {
+			utils.LogError("配置 macOS 系统代理失败: %v", err)
+			return
+		}
+		defer func() {
+			if err := proxy.RestoreProxySnapshotInMacOS(prevProxySnapshot, macProxySettings); err != nil {
+				utils.Warn("还原 macOS 系统代理失败: %v", err)
+			}
+		}()
+		utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
 	}
+
+	// 启动后检查并清理微信 LiteApp SDK 磁盘缓存（确保 libpag.js 经代理注入）
+	liteapp.StartCacheCleanup(runCtx, app.Cfg.Version)
 
 	// 2. 立即渲染界面面板 (不再受网络连接阻塞)
 	utils.PrintSeparator()
@@ -252,9 +295,9 @@ func (app *App) Run() {
 	utils.PrintSeparator()
 	utils.PrintLabelValue("⏳", "服务状态", "已启动")
 	utils.PrintLabelValue("🔌", "代理端口", app.Port)
-	utils.PrintLabelValue("📱", "支持平台", "微信视频号")
+	utils.PrintLabelValue("📱", "支持平台", "微信视频号 (Web / LiteApp)")
 
-	utils.LogSystemStart(app.Port, "进程代理")
+	utils.LogSystemStart(app.Port, proxyModeLabel)
 
 	// 3. 立即启动各类后台服务
 	go app.WSHub.Run()
@@ -277,20 +320,13 @@ func (app *App) Run() {
 		utils.Info("雷达服务未启用 (radar_enabled: false)")
 	}
 
-	// 4. 【异步】处理 Windows 代理和连通性检查 (不阻塞主线程)
+	// 4. 【异步】处理运行说明和连通性检查 (不阻塞主线程)
 	go func() {
-		// 页面入口提示与代理模式无关，保留微信 4.x 网页版适配。
-		if os_env == "windows" {
-			utils.Info("─────────────────────────────────────────────────────────────────")
-			utils.Info("💡 【微信 4.x / 4.2+ 版本重要操作说明】")
-			utils.Info("微信 4.x 左侧侧边栏「视频号」默认加载本地 LiteApp 离线包，不发起网页请求。")
-			utils.Info("若要启用注入脚本与功能按钮，请在微信【文件传输助手】或任意聊天中发送并点击：")
-			utils.Info("👉 https://channels.weixin.qq.com/web/pages/home?skipLiteApp=1")
-			utils.Info("   或：https://channels.weixin.qq.com/web/pages/feed?skipLiteApp=1")
-			utils.Info("   或：https://channels.weixin.qq.com/web/pages/s?q=关键词&skipLiteApp=1")
-			utils.Info("微信将以原生 Web 浏览器打开网页版，所有功能按钮将立即生效！")
-			utils.Info("─────────────────────────────────────────────────────────────────")
-		}
+		utils.Info("─────────────────────────────────────────────────────────────────")
+		utils.Info("💡 【微信 4.x LiteApp 注入说明】")
+		utils.Info("已启用 LiteApp 运行时注入（劫持 libpag.js + 缓存清理），无需再使用 skipLiteApp=1。")
+		utils.Info("直接点击 PC 微信左侧栏「视频号」即可自动注入脚本与功能按钮。")
+		utils.Info("─────────────────────────────────────────────────────────────────")
 
 		// 执行连通性自检
 		time.Sleep(1 * time.Second)
@@ -316,9 +352,7 @@ func (app *App) Run() {
 
 	sig := <-signalChan
 	utils.LogSystemShutdown(fmt.Sprintf("收到信号: %v", sig))
-	if os_env == "darwin" {
-		proxy.DisableProxyInMacOS(proxy.ProxySettings{Hostname: "127.0.0.1", Port: strconv.Itoa(app.Port)})
-	}
+	runCancel()
 
 	// 清理服务
 	if app.RadarService != nil {

@@ -36,3 +36,6 @@ var APIClientJS []byte
 
 //go:embed inject/keep_alive.js
 var KeepAliveJS []byte
+
+//go:embed inject/liteapp_runtime.js
+var LiteAppRuntimeJS []byte

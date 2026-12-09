@@ -21,6 +21,7 @@ hub_server/docs/
 
 *.exe
 *.exe~
+wx_channel_darwin_*
 *.dll
 *.so
 *.dylib

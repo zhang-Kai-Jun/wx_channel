@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,17 +26,48 @@ import (
 
 // ScriptHandler JavaScript注入处理器
 type ScriptHandler struct {
-	coreJS      []byte
-	homeJS      []byte
-	feedJS      []byte
-	profileJS   []byte
-	searchJS    []byte
-	mittJS      []byte
-	eventbusJS  []byte
-	utilsJS     []byte
-	apiClientJS []byte
-	keepAliveJS []byte
-	version     string
+	coreJS           []byte
+	homeJS           []byte
+	feedJS           []byte
+	profileJS        []byte
+	searchJS         []byte
+	mittJS           []byte
+	eventbusJS       []byte
+	utilsJS          []byte
+	apiClientJS      []byte
+	keepAliveJS      []byte
+	liteAppRuntimeJS []byte
+	version          string
+}
+
+// SetLiteAppRuntimeScript 设置 LiteApp 寄生注入引导脚本（拼接在 libpag.js 末尾）。
+func (h *ScriptHandler) SetLiteAppRuntimeScript(script []byte) {
+	if h == nil {
+		return
+	}
+	h.liteAppRuntimeJS = script
+}
+
+// BuildLiteAppBootstrapScripts 构建供 LiteApp 动态加载的整套注入脚本。
+func (h *ScriptHandler) BuildLiteAppBootstrapScripts(path string) string {
+	return h.buildInjectedScripts(path)
+}
+
+// RewriteJSBody 对目标 JS 字节执行 LiteApp 注入或 virtual_svg-icons-register Hook 改写。
+func (h *ScriptHandler) RewriteJSBody(host, path string, body []byte) ([]byte, bool) {
+	if domainpolicy.IsLiteAppSDKResource(host, path) {
+		if len(h.liteAppRuntimeJS) == 0 {
+			return body, false
+		}
+		injected := string(body) + "\n;" + string(h.liteAppRuntimeJS)
+		utils.Info("[LiteApp] 已向 %s 注入 liteapp_runtime.js", path)
+		return []byte(injected), true
+	}
+	content, changed := h.handleVirtualSvgIcons(path, string(body))
+	if !changed || content == string(body) {
+		return body, false
+	}
+	return []byte(content), true
 }
 
 // NewScriptHandler 创建脚本处理器
@@ -76,19 +106,6 @@ func (h *ScriptHandler) Handle(Conn *SunnyNet.HttpConn) (handled bool) {
 	host := domainpolicy.RequestHost(Conn.Request)
 	path := Conn.Request.URL.Path
 	if !domainpolicy.IsTargetHost(host) {
-		return false
-	}
-
-	// 针对 301/302 重定向到 channels.weixin.qq.com 的请求，确保 Location 追加 skipLiteApp=1
-	if Conn.Response != nil && Conn.Response.StatusCode >= 300 && Conn.Response.StatusCode < 400 {
-		loc := getResponseHeaderCaseInsensitive(Conn.Response.Header, "Location")
-		parsed, err := url.Parse(loc)
-		if err == nil && parsed.Hostname() == "channels.weixin.qq.com" && parsed.Query().Get("skipLiteApp") != "1" {
-			query := parsed.Query()
-			query.Set("skipLiteApp", "1")
-			parsed.RawQuery = query.Encode()
-			Conn.Response.Header.Set("Location", parsed.String())
-		}
 		return false
 	}
 
@@ -251,12 +268,6 @@ func (h *ScriptHandler) handleHTMLResponse(Conn *SunnyNet.HttpConn, host, path s
 	}
 
 	html := string(body)
-
-	// 添加版本号到JS引用
-	scriptReg1 := regexp.MustCompile(`src="([^"]{1,})\.js"`)
-	html = scriptReg1.ReplaceAllString(html, `src="$1.js`+h.version+`"`)
-	scriptReg2 := regexp.MustCompile(`href="([^"]{1,})\.js"`)
-	html = scriptReg2.ReplaceAllString(html, `href="$1.js`+h.version+`"`)
 	Conn.Response.Header.Set("__debug", "append_script")
 
 	cleanPath := strings.TrimSuffix(path, "/")
@@ -306,6 +317,23 @@ func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 		return false
 	}
 
+	if domainpolicy.IsLiteAppSDKResource(host, path) {
+		if Conn.Request.Method != http.MethodGet {
+			return false
+		}
+		rewritten, ok := h.RewriteJSBody(host, path, body)
+		if !ok {
+			return false
+		}
+		cleanModifiedResponseHeaders(Conn)
+		Conn.Response.Header.Del("ETag")
+		Conn.Response.Header.Del("Last-Modified")
+		Conn.Response.Header.Set("Cache-Control", "no-store")
+		Conn.Response.Header.Set("__debug", "liteapp_runtime")
+		Conn.Response.Body = io.NopCloser(bytes.NewBuffer(rewritten))
+		return true
+	}
+
 	// 记录所有JS文件的加载（用于调试）
 	utils.Info("[JS文件] Host=%s Path=%s", host, path)
 
@@ -314,25 +342,9 @@ func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 
 	content := string(body)
 
-	// 添加版本号到JS引用
-	depReg := regexp.MustCompile(`"js/([^"]{1,})\.js"`)
-	fromReg := regexp.MustCompile(`from\s*"([^"]{1,})\.js"`)
-	lazyImportReg := regexp.MustCompile(`import\("([^"]{1,})\.js"\)`)
-	importReg := regexp.MustCompile(`import\s*"([^"]{1,})\.js"`)
-	content = fromReg.ReplaceAllString(content, `from "$1.js`+h.version+`"`)
-	content = depReg.ReplaceAllString(content, `"js/$1.js`+h.version+`"`)
-	content = lazyImportReg.ReplaceAllString(content, `import("$1.js`+h.version+`")`)
-	content = importReg.ReplaceAllString(content, `import "$1.js`+h.version+`"`)
-
-	// 针对前端页面中的视频详情跳转链接，自动注入 skipLiteApp=1，避免微信打开本地 LiteApp 离线包导致无网络请求
-	if strings.Contains(content, "channels.weixin.qq.com/web/pages/feed?") && !strings.Contains(content, "skipLiteApp=1") {
-		content = strings.ReplaceAll(content, "channels.weixin.qq.com/web/pages/feed?", "channels.weixin.qq.com/web/pages/feed?skipLiteApp=1&")
-		utils.Info("[JS改写] 已为 %s 中的 feed 跳转链接注入 skipLiteApp=1", path)
-	}
-
 	// 处理不同的JS文件
-	content, _ = h.handleVirtualSvgIcons(path, content)
-	if content == string(body) {
+	content, changed := h.handleVirtualSvgIcons(path, content)
+	if !changed || content == string(body) {
 		return false
 	}
 
@@ -344,9 +356,6 @@ func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 
 // buildInjectedScripts 构建所有需要注入的脚本（根据页面路径注入不同脚本）
 func (h *ScriptHandler) buildInjectedScripts(path string) string {
-	// 异常监听先于桥接和采集脚本安装，桥接仍先于微信原生脚本执行。
-	bridgeHookScript := h.getBridgeHookScript()
-
 	// 日志面板脚本（必须在最前面，以便拦截所有console输出）- 所有页面都需要
 	logPanelScript := h.getLogPanelScript()
 
@@ -375,7 +384,7 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 	savePageContentScript := h.getSavePageContentScript()
 
 	// 基础脚本（所有页面都需要）
-	baseScripts := h.getPerformanceDiagnosticsScript() + bridgeHookScript + logPanelScript + mittScript + eventbusScript + utilsScript + apiClientScript + keepAliveScript + coreScript + feedScript + profileScript + searchScript + homeScript + captureUrlScript + savePageContentScript
+	baseScripts := h.getPerformanceDiagnosticsScript() + logPanelScript + mittScript + eventbusScript + utilsScript + apiClientScript + keepAliveScript + coreScript + feedScript + profileScript + searchScript + homeScript + captureUrlScript + savePageContentScript
 
 	// 根据页面路径决定是否注入特定脚本
 	var pageSpecificScripts string
@@ -430,46 +439,6 @@ setTimeout(function() {
 </script>`
 
 	return baseScripts + pageSpecificScripts + initScript
-}
-
-// getBridgeHookScript 拦截微信 JSBridge，确保所有跳转自动携带 skipLiteApp=1，避免跳转到本地无网络请求的 LiteApp 容器
-func (h *ScriptHandler) getBridgeHookScript() string {
-	return `<script>
-(function() {
-	function hookBridge(b) {
-		if (!b || b.__skip_liteapp_hooked) return;
-		b.__skip_liteapp_hooked = true;
-		var orig = b.invoke;
-		if (typeof orig === 'function') {
-			b.invoke = function(action, params, callback) {
-				if (action === 'openUrlWithExtraWebview' && params && params.url) {
-					if (params.url.indexOf('channels.weixin.qq.com') !== -1 && params.url.indexOf('skipLiteApp=1') === -1) {
-						params.url += (params.url.indexOf('?') !== -1 ? '&' : '?') + 'skipLiteApp=1';
-						console.log('[WeixinJSBridge Hook] 已为 openUrlWithExtraWebview 追加 skipLiteApp=1:', params.url);
-					}
-				}
-				return orig.apply(this, arguments);
-			};
-		}
-	}
-	if (window.WeixinJSBridge) {
-		hookBridge(window.WeixinJSBridge);
-	} else {
-		var _b = undefined;
-		try {
-			Object.defineProperty(window, 'WeixinJSBridge', {
-				configurable: true,
-				enumerable: true,
-				get: function() { return _b; },
-				set: function(v) { _b = v; hookBridge(v); }
-			});
-		} catch(e) {}
-		document.addEventListener('WeixinJSBridgeReady', function() {
-			hookBridge(window.WeixinJSBridge);
-		});
-	}
-})();
-</script>`
 }
 
 // getCaptureUrlScript 获取捕获完整URL的脚本

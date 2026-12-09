@@ -185,21 +185,32 @@ func (h *APIHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	return false
 }
 
-// handleCORS 处理CORS预检请求
-func (h *APIHandler) handleCORS(Conn *SunnyNet.HttpConn) {
-	headers := http.Header{}
-	headers.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		for _, o := range h.getConfig().AllowedOrigins {
+func applyChannelCORSHeaders(headers http.Header, origin string, cfg *config.Config) {
+	if origin == "" {
+		return
+	}
+	if origin == domainpolicy.LiteAppOrigin || origin == "https://channels.weixin.qq.com" {
+		headers.Set("Access-Control-Allow-Origin", origin)
+		headers.Set("Vary", "Origin")
+		return
+	}
+	if cfg != nil {
+		for _, o := range cfg.AllowedOrigins {
 			if o == origin {
 				headers.Set("Access-Control-Allow-Origin", origin)
 				headers.Set("Vary", "Origin")
-				break
+				return
 			}
 		}
 	}
+}
+
+// handleCORS 处理CORS预检请求
+func (h *APIHandler) handleCORS(Conn *SunnyNet.HttpConn) {
+	headers := http.Header{}
+	headers.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
+	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	Conn.StopRequest(204, "", headers)
 }
 
@@ -207,18 +218,7 @@ func (h *APIHandler) handleCORS(Conn *SunnyNet.HttpConn) {
 func (h *APIHandler) sendEmptyResponse(Conn *SunnyNet.HttpConn) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		if origin != "" {
-			for _, o := range h.getConfig().AllowedOrigins {
-				if o == origin {
-					headers.Set("Access-Control-Allow-Origin", origin)
-					headers.Set("Vary", "Origin")
-					break
-				}
-			}
-		}
-	}
+	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	Conn.StopRequest(200, string(response.SuccessJSON(nil)), headers)
 }
 
@@ -227,18 +227,7 @@ func (h *APIHandler) sendErrorResponse(Conn *SunnyNet.HttpConn, err error) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		if origin != "" {
-			for _, o := range h.getConfig().AllowedOrigins {
-				if o == origin {
-					headers.Set("Access-Control-Allow-Origin", origin)
-					headers.Set("Vary", "Origin")
-					break
-				}
-			}
-		}
-	}
+	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	// 记录错误但不中断流程（实际响应错误给客户端）
 	utils.LogError("API Error: %v", err)
 	Conn.StopRequest(500, string(response.ErrorJSON(500, err.Error())), headers)

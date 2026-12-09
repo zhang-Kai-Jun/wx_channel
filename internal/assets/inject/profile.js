@@ -3,11 +3,13 @@
  */
 
 function __wx_is_profile_page__() {
-  return window.location.pathname.includes('/pages/profile');
+  var p = window.location.pathname;
+  return p.includes('/pages/profile') || p.includes('/pages/lite/profile');
 }
 
 function __wx_is_account_like_page__() {
-  return window.location.pathname.includes('/pages/account/like');
+  var p = window.location.pathname;
+  return p.includes('/pages/account/like') || p.includes('/pages/lite/account/like');
 }
 
 function __wx_is_profile_like_list_page__() {
@@ -644,7 +646,8 @@ window.__wx_channels_profile_collector = {
         }
 
         copyLinkButton.onclick = function () {
-          var profileUrl = window.location.origin + '/web/pages/profile?username=' + (new URL(window.location.href).searchParams.get('username') || '');
+          var profileOrigin = window.location.origin === 'https://liteapp.weixin.qq.com' ? 'https://channels.weixin.qq.com' : window.location.origin;
+          var profileUrl = profileOrigin + '/web/pages/profile?username=' + (new URL(window.location.href).searchParams.get('username') || '');
           console.log('[Profile] 复制链接:', profileUrl);
           if (navigator.clipboard && navigator.clipboard.writeText) {
             console.log('[Profile] 使用 clipboard API 复制');

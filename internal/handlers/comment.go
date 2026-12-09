@@ -405,23 +405,7 @@ func (h *CommentHandler) sendEmptyResponse(Conn *SunnyNet.HttpConn) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-
-	// CORS
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		if origin != "" {
-			for _, o := range h.getConfig().AllowedOrigins {
-				if o == origin {
-					headers.Set("Access-Control-Allow-Origin", origin)
-					headers.Set("Vary", "Origin")
-					headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
-					headers.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-					break
-				}
-			}
-		}
-	}
-
+	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	headers.Set("__debug", "fake_resp")
 	Conn.StopRequest(200, `{"success":true}`, headers)
 }
@@ -431,23 +415,7 @@ func (h *CommentHandler) sendErrorResponse(Conn *SunnyNet.HttpConn, err error) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-
-	// CORS
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		if origin != "" {
-			for _, o := range h.getConfig().AllowedOrigins {
-				if o == origin {
-					headers.Set("Access-Control-Allow-Origin", origin)
-					headers.Set("Vary", "Origin")
-					headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
-					headers.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-					break
-				}
-			}
-		}
-	}
-
+	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	errorMsg := fmt.Sprintf(`{"success":false,"error":"%s"}`, err.Error())
 	Conn.StopRequest(500, errorMsg, headers)
 }
@@ -457,23 +425,7 @@ func (h *CommentHandler) sendJSONResponse(Conn *SunnyNet.HttpConn, data interfac
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-
-	// CORS
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		if origin != "" {
-			for _, o := range h.getConfig().AllowedOrigins {
-				if o == origin {
-					headers.Set("Access-Control-Allow-Origin", origin)
-					headers.Set("Vary", "Origin")
-					headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
-					headers.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-					break
-				}
-			}
-		}
-	}
-
+	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	body, _ := json.Marshal(data)
 	Conn.StopRequest(200, string(body), headers)
 }

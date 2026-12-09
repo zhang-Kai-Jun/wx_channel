@@ -107,7 +107,7 @@ function __try_collect_page_data() {
 function __is_direct_video_home_page() {
   try {
     var currentUrl = new URL(window.location.href);
-    if (!currentUrl.pathname.includes('/pages/home')) return false;
+    if (!currentUrl.pathname.includes('/pages/home') && !currentUrl.pathname.includes('/pages/lite/home')) return false;
     var hasOidNid = !!(currentUrl.searchParams.get('oid') && currentUrl.searchParams.get('nid'));
     var hasContextId = !!currentUrl.searchParams.get('context_id');
     return hasOidNid || hasContextId;
@@ -124,7 +124,7 @@ function __is_direct_video_home_page() {
 function __should_use_feed_mode_for_home_page() {
   try {
     var currentUrl = new URL(window.location.href);
-    if (!currentUrl.pathname.includes('/pages/home')) return false;
+    if (!currentUrl.pathname.includes('/pages/home') && !currentUrl.pathname.includes('/pages/lite/home')) return false;
 
     var hasOidNid = !!(currentUrl.searchParams.get('oid') && currentUrl.searchParams.get('nid'));
     var fromSubPage = currentUrl.searchParams.get('fromSubPage') || '';
@@ -147,7 +147,7 @@ function __start_home_slide_monitor() {
   if (window.__wx_home_slide_timer__) return;
 
   window.__wx_home_slide_timer__ = setInterval(function () {
-    if (!window.location.pathname.includes('/pages/home')) return;
+    if (!window.location.pathname.includes('/pages/home') && !window.location.pathname.includes('/pages/lite/home')) return;
 
     __update_tab_display();
 
@@ -495,7 +495,7 @@ async function insert_channel_tools() {
   console.log('[home.js] 当前页面路径:', pathname);
 
   // 搜索页面由 search.js 处理
-  if (pathname.includes('/pages/s')) {
+  if (pathname.includes('/pages/s') || pathname.includes('/pages/lite/s')) {
     console.log('[home.js] 搜索页面由 search.js 处理');
     if (window.__wx_channels_search_collector && typeof window.__wx_channels_search_collector.injectToolbarIcon === 'function') {
       window.__wx_channels_search_collector.injectToolbarIcon();
@@ -504,7 +504,7 @@ async function insert_channel_tools() {
   }
 
   // Feed页面（视频详情页）或作品独立预览页（/finder-preview/pages/sph 或 /sph）
-  if (pathname.includes('/pages/feed') || pathname.includes('/finder-preview') || pathname.includes('/sph')) {
+  if (pathname.includes('/pages/feed') || pathname.includes('/pages/lite/feed') || pathname.includes('/finder-preview') || pathname.includes('/sph')) {
     console.log('[home.js] 检测到Feed/作品预览页面');
     if (typeof __insert_tools_to_feed_page === 'function') {
       var success = await __insert_tools_to_feed_page();
@@ -515,7 +515,7 @@ async function insert_channel_tools() {
   }
 
   // Home页面
-  if (pathname.includes('/pages/home')) {
+  if (pathname.includes('/pages/home') || pathname.includes('/pages/lite/home')) {
     console.log('[home.js] 检测到Home页面，启动监控并注入操作栏工具按钮');
     __start_tab_monitor();
     __start_home_slide_monitor();

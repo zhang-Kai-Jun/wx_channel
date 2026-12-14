@@ -3,6 +3,7 @@ package websocket
 import (
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	"wx_channel/internal/utils"
@@ -66,10 +67,20 @@ func pagePathMatches(actual, expected string) bool {
 	if expected == "" {
 		return true
 	}
-	if expected == searchPagePath && actual == "/pages/s" {
+	if actual == expected {
 		return true
 	}
-	return actual == expected
+	switch expected {
+	case searchPagePath:
+		return strings.HasSuffix(actual, "/pages/s") || strings.HasSuffix(actual, "/pages/lite/s")
+	case feedPagePath:
+		return strings.HasSuffix(actual, "/pages/feed") || strings.HasSuffix(actual, "/pages/lite/feed")
+	case profilePagePath:
+		return strings.HasSuffix(actual, "/pages/profile") || strings.HasSuffix(actual, "/pages/lite/profile")
+	case "/web/pages/home":
+		return strings.HasSuffix(actual, "/pages/home") || strings.HasSuffix(actual, "/pages/lite/home")
+	}
+	return false
 }
 
 // sameTargetURL 校验作者主页、搜索页或作品详情页的身份参数是否一致。

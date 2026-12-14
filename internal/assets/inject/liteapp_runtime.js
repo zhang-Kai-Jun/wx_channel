@@ -87,6 +87,41 @@
     install(exports) {
       const handle_data = (result) => result && result.data;
       const handle_object = (result) => result && result.data && result.data.object;
+      const handle_search = (result) => {
+        const data = result && result.data;
+        if (!data) return null;
+        const lives = Array.isArray(data.liveObjectList) ? data.liveObjectList.slice() : [];
+        const accounts = (data.acctList || data.infoList || []).slice();
+        accounts.forEach((info) => {
+          if (info && info.liveStatus === 1 && info.liveInfo && info.contact) {
+            const thumb = info.liveInfo.media && info.liveInfo.media[0] ? info.liveInfo.media[0].thumbUrl : "";
+            lives.push({
+              id: info.contact.username,
+              objectId: info.contact.username,
+              nickname: info.contact.nickname,
+              username: info.contact.username,
+              description: info.liveInfo.description || "",
+              streamUrl: info.liveInfo.streamUrl,
+              coverUrl: thumb,
+              thumbUrl: thumb,
+              liveInfo: info.liveInfo,
+              type: "live",
+            });
+          }
+        });
+        let rawFeeds = data.objectList || data.object || data.feeds || data.feedList || [];
+        if (rawFeeds.length === 0 && Array.isArray(data.multiFeedStream)) {
+          rawFeeds = [];
+          data.multiFeedStream.forEach((stream) => {
+            if (!stream) return;
+            const sFeeds = stream.objectList || stream.object || stream.feeds || stream.feedList || stream.items || stream.streamList || [];
+            if (Array.isArray(sFeeds)) {
+              rawFeeds = rawFeeds.concat(sFeeds);
+            }
+          });
+        }
+        return { feeds: rawFeeds, accounts, lives, raw: data };
+      };
       const events = {
         finderInit: ["Init", handle_data],
         finderGetCommentDetail: ["FeedProfileLoaded", handle_object],
@@ -104,8 +139,8 @@
         finderLiveUserPage: ["LiveUserFeedsLoaded", handle_object],
         finderGetLiveInfo: ["LiveProfileLoaded", handle_data],
         joinLive: ["JoinLive", handle_data],
-        finderPCSearch: ["SearchResultLoaded", handle_data],
-        finderSearch: ["SearchResultLoaded", handle_data],
+        finderPCSearch: ["SearchResultLoaded", handle_search],
+        finderSearch: ["SearchResultLoaded", handle_search],
       };
       const changes = [];
       const targets = new Set();
@@ -218,9 +253,16 @@
         properties?.$route?.path ||
         properties?.$router?.currentRoute?.value?.path ||
         "";
-      if (routePath.includes("home")) return "/web/pages/home";
-      if (routePath.includes("profile")) return "/web/pages/profile";
-      if (routePath.includes("search") || routePath === "/s") return "/web/pages/s";
+      const combined = routePath + " " + (window.location.pathname || "");
+      if (combined.includes("/home") || routePath.includes("home")) return "/web/pages/home";
+      if (combined.includes("/profile") || routePath.includes("profile")) return "/web/pages/profile";
+      if (
+        routePath.includes("search") ||
+        routePath === "/s" ||
+        /\/pages\/(lite\/)?s(\/|$|\s)/.test(combined)
+      ) {
+        return "/web/pages/s";
+      }
       return "/web/pages/feed";
     },
     async replay(services) {

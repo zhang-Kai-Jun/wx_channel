@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -276,6 +277,18 @@ func (h *ScriptHandler) handleHTMLResponse(Conn *SunnyNet.HttpConn, host, path s
 	if isChannelPage {
 		// 根据页面路径注入不同的脚本
 		injectedScripts := h.buildInjectedScripts(cleanPath)
+		if runtime.GOOS == "darwin" && strings.HasPrefix(cleanPath, "/web/pages/") {
+			updated, importMap, err := versionWebAPIBundle(html)
+			if err != nil {
+				utils.Warn("[Web API] 无法生成模块加载地址，页面=%s: %v", cleanPath, err)
+			} else if importMap != "" {
+				html = updated
+				injectedScripts = importMap + "\n" + injectedScripts
+				utils.Info("[Web API] 已为当前页面更新业务模块加载地址，页面=%s", cleanPath)
+			} else if cleanPath == "/web/pages/feed" {
+				utils.Warn("[Web API] 首页 HTML 未声明已知业务模块，页面=%s", cleanPath)
+			}
+		}
 
 		// 宽容匹配 <head>
 		headIdx := strings.Index(strings.ToLower(html), "<head>")

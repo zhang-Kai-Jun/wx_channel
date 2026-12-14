@@ -62,6 +62,29 @@ func TestManualNavigationAndTaskNavigationUseSeparateSelectors(t *testing.T) {
 			return err
 		})
 	}
+	checkNavigationDispatch(t, h, latest, "open_mac_link", func() error {
+		_, err := h.CallMacOpenLink("https://channels.weixin.qq.com/web/pages/profile", time.Second)
+		return err
+	})
+}
+
+func TestMacClosePrefersFeedAndLeavesHomeOpen(t *testing.T) {
+	h := NewHub(nil)
+	feed := navigationClient(h, "/a/finder/app/pages/lite/feed", 1, 0)
+	profile := navigationClient(h, profilePagePath, 2, 0)
+	home := navigationClient(h, "/a/finder/app/pages/lite/home", 3, 0)
+	h.clients[feed], h.clients[profile], h.clients[home] = true, true, true
+	closeCurrent := func() error {
+		_, err := h.CallMacCloseCurrent(time.Second)
+		return err
+	}
+	checkNavigationDispatch(t, h, feed, "close_mac_current", closeCurrent)
+	delete(h.clients, feed)
+	checkNavigationDispatch(t, h, profile, "close_mac_current", closeCurrent)
+	delete(h.clients, profile)
+	if err := closeCurrent(); err == nil {
+		t.Fatal("expected the home page to remain open")
+	}
 }
 
 func TestTaskNavigationReturnsToExistingListAfterDetailDisconnects(t *testing.T) {

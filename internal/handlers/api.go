@@ -391,8 +391,12 @@ func (h *APIHandler) HandleDOMAction(Conn *SunnyNet.HttpConn) {
 		return
 	}
 
-	if req.Action == "open_link" {
+	if req.Action == "open_link" || req.Action == "open_mac_link" {
 		h.handleManualOpenLink(Conn, domReq)
+		return
+	}
+	if req.Action == "close_mac_current" {
+		h.handleMacCloseCurrent(Conn)
 		return
 	}
 

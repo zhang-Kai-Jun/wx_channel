@@ -147,10 +147,10 @@ func prepareSDKCacheWhenIdle(profilesRoot string, isRunning func() (bool, error)
 	if err != nil || running {
 		return cacheCleanupResult{deferred: running}, err
 	}
-	return prepareSDKCache(profilesRoot, isRunning)
+	return prepareBrowserCache(profilesRoot, isRunning, sdkCacheKeyMatches)
 }
 
-func prepareSDKCache(profilesRoot string, isRunning func() (bool, error)) (cacheCleanupResult, error) {
+func prepareBrowserCache(profilesRoot string, isRunning func() (bool, error), matchesSimpleKey func([]byte) bool) (cacheCleanupResult, error) {
 	result := cacheCleanupResult{}
 	profiles, err := os.ReadDir(profilesRoot)
 	if os.IsNotExist(err) {
@@ -211,7 +211,7 @@ func prepareSDKCache(profilesRoot string, isRunning func() (bool, error)) (cache
 				continue
 			}
 			cachePath := filepath.Join(cacheDir, file.Name())
-			matches, err := simpleCacheMatches(cachePath)
+			matches, err := simpleCacheMatches(cachePath, matchesSimpleKey)
 			if err != nil {
 				scanErrors = append(scanErrors, fmt.Errorf("read %s: %w", cachePath, err))
 			} else if matches {
@@ -233,7 +233,7 @@ func prepareSDKCache(profilesRoot string, isRunning func() (bool, error)) (cache
 		if c.blockfile {
 			backupDir, err = moveBlockfileCache(c.path)
 		} else {
-			backupDir, err = moveSimpleCache(c.path)
+			backupDir, err = moveSimpleCache(c.path, matchesSimpleKey)
 		}
 		if err != nil {
 			scanErrors = append(scanErrors, err)
@@ -255,7 +255,7 @@ func isValidCacheDirectory(path string) (bool, error) {
 	return info.IsDir() && info.Mode()&os.ModeSymlink == 0, nil
 }
 
-func simpleCacheMatches(path string) (bool, error) {
+func simpleCacheMatches(path string, matchesKey func([]byte) bool) (bool, error) {
 	file, err := openCacheFile(path)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -286,20 +286,48 @@ func simpleCacheMatches(path string) (bool, error) {
 		}
 		return false, err
 	}
-	return sdkCacheKeyMatches(key), nil
+	return matchesKey(key), nil
+}
+
+func parsedCacheURL(key []byte) *url.URL {
+	cacheKey := string(key)
+	urlStart := strings.Index(cacheKey, "https://")
+	// 分区缓存键可能以站点地址开头，实际资源 URL 位于最后一个空格之后。
+	if resourceStart := strings.LastIndex(cacheKey, " https://"); resourceStart >= 0 {
+		urlStart = resourceStart + 1
+	}
+	if urlStart < 0 {
+		return nil
+	}
+	resourceURL, err := url.Parse(cacheKey[urlStart:])
+	if err != nil || resourceURL.User != nil {
+		return nil
+	}
+	return resourceURL
 }
 
 func sdkCacheKeyMatches(key []byte) bool {
-	urlStart := strings.Index(string(key), "https://")
-	if urlStart < 0 {
-		return false
-	}
-	sdkURL, err := url.Parse(string(key[urlStart:]))
-	return err == nil && sdkURL.User == nil && domainpolicy.IsLiteAppSDKResource(sdkURL.Host, sdkURL.Path)
+	resourceURL := parsedCacheURL(key)
+	return resourceURL != nil && domainpolicy.IsLiteAppSDKResource(resourceURL.Host, resourceURL.Path)
 }
 
-func moveSimpleCache(cachePath string) (string, error) {
-	matches, err := simpleCacheMatches(cachePath)
+func darwinCacheKeyMatches(key []byte) bool {
+	resourceURL := parsedCacheURL(key)
+	if resourceURL == nil {
+		return false
+	}
+	if domainpolicy.IsLiteAppSDKResource(resourceURL.Host, resourceURL.Path) {
+		return true
+	}
+	// 同一个 Web 模块由 ScriptHandler 改写，并在执行时发出 APILoaded。
+	const prefix = "/t/wx_fed/finder/web/web-finder/res/js/virtual_svg-icons-register."
+	return domainpolicy.NormalizeHost(resourceURL.Host) == "res.wx.qq.com" &&
+		strings.HasPrefix(resourceURL.Path, prefix) && strings.HasSuffix(resourceURL.Path, ".js") &&
+		!strings.Contains(resourceURL.Path[len(prefix):], "/")
+}
+
+func moveSimpleCache(cachePath string, matchesKey func([]byte) bool) (string, error) {
+	matches, err := simpleCacheMatches(cachePath, matchesKey)
 	if err != nil || !matches {
 		return "", err
 	}

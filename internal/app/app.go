@@ -46,6 +46,8 @@ type App struct {
 	CurrentPageURL string
 	LogInitMsg     string
 
+	upstreamProxyURL string
+
 	// 处理器
 	APIHandler        *handlers.APIHandler
 	ScriptHandler     *handlers.ScriptHandler
@@ -229,6 +231,10 @@ func (app *App) Run() {
 	}
 
 	// 1. 立即启动核心驱动
+	var stopUpstreamRelay func()
+	app.upstreamProxyURL, stopUpstreamRelay = startMacUpstreamRelay()
+	defer stopUpstreamRelay()
+
 	app.Sunny.SetGoCallback(GlobalHttpCallback, nil, nil, nil)
 	sunnyErr := app.Sunny.Start().Error
 	if sunnyErr != nil {
@@ -401,6 +407,11 @@ func (app *App) HandleRequest(Conn *SunnyNet.HttpConn) {
 			if interceptor != nil && interceptor.Handle(Conn) {
 				return
 			}
+		}
+
+		// macOS 下为目标域名启用本地多 IP 竞速上游转发器，避免 SunnyNet 缓存命中黑洞 CDN IP
+		if app.upstreamProxyURL != "" && domainpolicy.IsTargetHost(host) {
+			Conn.SetAgent(app.upstreamProxyURL)
 		}
 	} else if Conn.Type == public.HttpResponseOK {
 		if domainpolicy.IsTargetHost(host) && Conn.Response != nil {

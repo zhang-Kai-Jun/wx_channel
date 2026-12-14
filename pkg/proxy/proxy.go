@@ -42,14 +42,15 @@ type networkProxyInfo struct {
 	Port    string
 }
 
-// MacOSProxySnapshot 记录开启本地代理前的系统 HTTP/HTTPS 代理状态，退出时用于无损还原。
+// MacOSProxySnapshot 记录开启本地代理前的系统 HTTP/HTTPS/SOCKS 代理状态，退出时用于无损还原。
 type MacOSProxySnapshot struct {
 	Device string
 	Web    networkProxyInfo
 	Secure networkProxyInfo
+	Socks  networkProxyInfo
 }
 
-// CaptureProxySnapshotInMacOS 捕获指定网络服务当前的 HTTP/HTTPS 代理配置。
+// CaptureProxySnapshotInMacOS 捕获指定网络服务当前的 HTTP/HTTPS/SOCKS 代理配置。
 func CaptureProxySnapshotInMacOS(device string) (*MacOSProxySnapshot, error) {
 	settings := (ProxySettings{Device: device}).WithDefaults()
 	webInfo, err := readNetworkProxy(settings.Device, false)
@@ -60,11 +61,16 @@ func CaptureProxySnapshotInMacOS(device string) (*MacOSProxySnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &MacOSProxySnapshot{
+	socksInfo, _ := readNetworkProxyByCmd(settings.Device, "-getsocksfirewallproxy")
+	snap := &MacOSProxySnapshot{
 		Device: settings.Device,
 		Web:    *webInfo,
 		Secure: *secureInfo,
-	}, nil
+	}
+	if socksInfo != nil {
+		snap.Socks = *socksInfo
+	}
+	return snap, nil
 }
 
 // RestoreProxySnapshotInMacOS 仅当当前系统代理仍指向 expected 时，无损还原为启动前的代理状态。
@@ -96,6 +102,12 @@ func RestoreProxySnapshotInMacOS(snap *MacOSProxySnapshot, expected ProxySetting
 			_ = exec.Command("networksetup", "-setsecurewebproxystate", device, "off").Run()
 		}
 	}
+	if snap.Socks.Enabled && snap.Socks.Server != "" && snap.Socks.Port != "" {
+		curSocks, err := readNetworkProxyByCmd(device, "-getsocksfirewallproxy")
+		if err == nil && !curSocks.Enabled {
+			_ = exec.Command("networksetup", "-setsocksfirewallproxy", device, snap.Socks.Server, snap.Socks.Port).Run()
+		}
+	}
 	return nil
 }
 
@@ -116,6 +128,9 @@ func EnableProxyInMacOS(args ProxySettings) error {
 	if output, err := cmd2.CombinedOutput(); err != nil {
 		return fmt.Errorf("设置 HTTPS 代理失败 (%s): %v %s", args.Device, err, strings.TrimSpace(string(output)))
 	}
+	// macOS 上 Chromium/WeChatAppEx 优先走 SOCKS 代理；若残留 Clash 等 SOCKS 代理，
+	// 会直接绕过本地 HTTP/HTTPS 代理导致拦截失效，因此开启期间暂关 SOCKS，退出时按快照无损还原。
+	_ = exec.Command("networksetup", "-setsocksfirewallproxystate", args.Device, "off").Run()
 	_ = ensureLoopbackBypassInMacOS(args.Device)
 	return nil
 }
@@ -195,6 +210,10 @@ func readNetworkProxy(device string, secure bool) (*networkProxyInfo, error) {
 	if secure {
 		command = "-getsecurewebproxy"
 	}
+	return readNetworkProxyByCmd(device, command)
+}
+
+func readNetworkProxyByCmd(device, command string) (*networkProxyInfo, error) {
 	output, err := exec.Command("networksetup", command, device).Output()
 	if err != nil {
 		return nil, fmt.Errorf("读取系统代理失败: %w", err)

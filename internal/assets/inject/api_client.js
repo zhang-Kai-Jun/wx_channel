@@ -703,6 +703,49 @@ window.__wx_api_client = {
     }, 100);
   },
 
+  // Mac 专用打开链接方法：通过 WeixinJSBridge.invoke('openUrlWithExtraWebview') 由微信原生带登录态打开目标 URL。
+  openMacLink: function (id, body) {
+    var targetUrl = (body && typeof body.url === 'string') ? body.url.trim() : '';
+    if (!targetUrl) {
+      this.sendResponse(id, { success: false, message: '缺少目标链接参数 url' });
+      return;
+    }
+    this.sendResponse(id, { success: true, message: '正在打开链接' });
+    setTimeout(function () {
+      window.__wx_cached_cards = null;
+      window.__wx_current_feed = null;
+      try {
+        if (window.WeixinJSBridge && typeof window.WeixinJSBridge.invoke === 'function') {
+          window.WeixinJSBridge.invoke('openUrlWithExtraWebview', { url: targetUrl });
+          return;
+        }
+      } catch (e) {
+        console.warn('[API客户端] openMacLink openUrlWithExtraWebview 失败:', e);
+      }
+      window.location.href = targetUrl;
+    }, 100);
+  },
+
+  // Mac 专用关闭当前页面方法：先回执再调用原生 closeWindow / window.close，避免 WS 提前断开报错。
+  closeMacCurrent: function (id) {
+    this.sendResponse(id, { success: true, message: '正在关闭当前页面' });
+    setTimeout(function () {
+      try {
+        if (window.lite && window.lite.jsapi && typeof window.lite.jsapi.invoke === 'function') {
+          window.lite.jsapi.invoke('closeWindow', { animated: false });
+          return;
+        }
+      } catch (e) {}
+      try {
+        if (window.WeixinJSBridge && typeof window.WeixinJSBridge.invoke === 'function') {
+          window.WeixinJSBridge.invoke('closeWindow', {});
+          return;
+        }
+      } catch (e) {}
+      try { window.close(); } catch (e) {}
+    }, 50);
+  },
+
   // Snapshot state is captured by task, never inferred from mutable global IDs or log text.
   startCommentSnapshot: function (body) {
     var taskId = body.task_id || '';
@@ -841,10 +884,15 @@ window.__wx_api_client = {
 
   // 作品 Store 可能晚于页面注册；只从当前播放区域取 DOM ID，绝不从主页列表推断。
   currentWorkId: function() {
-    if (!/^\/web\/pages\/(feed|home)\/?$/.test(window.location.pathname)) return '';
+    var path = window.location.pathname;
+    var isLiteFeed = window.location.hostname === 'liteapp.weixin.qq.com' &&
+      /^\/a\/finder\/[^/]+\/pages\/lite\/feed\/?$/.test(path);
+    if (!isLiteFeed && !/^\/web\/pages\/(feed|home)\/?$/.test(path)) return '';
     var scope = this.getPlaybackScope();
     var feed = scope && scope.querySelector('[id^="flow-feed-"]');
     if (feed) return feed.id.replace(/^flow-feed-/, '');
+    // LiteApp 的 Store 可能预取其他作品；只接受当前播放区域的 DOM 身份。
+    if (isLiteFeed) return '';
     return String((window.__wx_channels_store__ && window.__wx_channels_store__.profile && window.__wx_channels_store__.profile.id) || '');
   },
 
@@ -929,6 +977,14 @@ window.__wx_api_client = {
       }
       if (key === 'key:channels:dom_action' && body.action === 'open_link') {
         this.openManualLink(id, body);
+        return;
+      }
+      if (key === 'key:channels:dom_action' && body.action === 'open_mac_link') {
+        this.openMacLink(id, body);
+        return;
+      }
+      if (key === 'key:channels:dom_action' && body.action === 'close_mac_current') {
+        this.closeMacCurrent(id);
         return;
       }
       // 通用 DOM 动作页面实例与作者/作品身份校验（不仅限于评论采集，覆盖点赞、关注、评论、列表等所有绑定操作）
@@ -1069,7 +1125,24 @@ window.__wx_api_client = {
 
             console.log('[API客户端] 执行页面导航到:', body.url);
             if (body.url && body.url.trim()) {
-              window.location.href = body.url;
+              var targetUrl = body.url.trim();
+              if (window.location.origin === 'https://liteapp.weixin.qq.com' &&
+                  window.WeixinJSBridge && typeof window.WeixinJSBridge.invoke === 'function') {
+                // LiteApp 环境下打开 channels.weixin.qq.com/web/pages/* 时补齐 skipLiteApp=1，
+                // 让微信通过 GetA8Key 打开标准 Web 视图，确保 virtual_svg-icons-register 全量 API 拦截生效
+                try {
+                  var parsedTarget = new URL(targetUrl);
+                  if (parsedTarget.hostname === 'channels.weixin.qq.com' &&
+                      parsedTarget.pathname.indexOf('/web/pages/') === 0 &&
+                      !parsedTarget.searchParams.has('skipLiteApp')) {
+                    parsedTarget.searchParams.set('skipLiteApp', '1');
+                    targetUrl = parsedTarget.toString();
+                  }
+                } catch (e) {}
+                window.WeixinJSBridge.invoke('openUrlWithExtraWebview', { url: targetUrl });
+              } else {
+                window.location.href = targetUrl;
+              }
             } else {
               window.location.reload();
             }
@@ -1568,7 +1641,8 @@ window.__wx_api_client = {
     var stopped = false;
     var current = null;
     var enabled = function() {
-      return !stopped && /^\/web\/pages\/(feed|home)\/?$/.test(window.location.pathname);
+      var pathname = window.location.pathname || '';
+      return !stopped && (/^\/web\/pages\/(feed|home)\/?$/.test(pathname) || /\/pages\/lite\/(feed|home)\/?$/.test(pathname));
     };
     var syncTarget = function() {
       var target = self.getPlaybackTarget();

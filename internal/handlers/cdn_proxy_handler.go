@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +68,18 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	}
 
 	needsRewrite := domainpolicy.IsJavaScriptResource(host, path)
+	upstream := *Conn.Request.URL
+	strictWebAPICache := false
+	if needsRewrite && !domainpolicy.IsLiteAppSDKResource(host, path) {
+		query := upstream.Query()
+		versioned := query.Has(webAPICacheKey)
+		strictWebAPICache = runtime.GOOS == "darwin" || versioned
+		if versioned {
+			query.Del(webAPICacheKey)
+			upstream.RawQuery = query.Encode()
+			utils.Info("[Web API] 收到本次页面的业务模块请求，资源=%s", path)
+		}
+	}
 	cacheable := needsRewrite || isCacheableStaticCDNPath(path)
 	if cacheable {
 		h.mu.RLock()
@@ -85,7 +99,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		}
 	}
 
-	targetURL := "https://res.wx.qq.com" + Conn.Request.URL.RequestURI()
+	targetURL := "https://res.wx.qq.com" + upstream.RequestURI()
 	statusCode, respHeaders, body, err := h.fetchWithRetry(targetURL, Conn.Request.Header, needsRewrite)
 	if err != nil {
 		utils.Warn("[CDN代理] 拉取失败 %s: %v", targetURL, err)
@@ -93,19 +107,28 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	}
 
 	outHeaders := copySafeResponseHeaders(respHeaders)
-	if needsRewrite && statusCode == http.StatusOK && h.scriptHandler != nil {
-		if rewritten, ok := h.scriptHandler.RewriteJSBody(host, path, body); ok {
-			body = rewritten
+	canCacheBody := !strictWebAPICache
+	if needsRewrite && statusCode == http.StatusOK {
+		rewrote := false
+		if h.scriptHandler != nil {
+			if rewritten, ok := h.scriptHandler.RewriteJSBody(host, path, body); ok {
+				body = rewritten
+				rewrote = true
+				canCacheBody = !strictWebAPICache || bytes.Contains(body, []byte(webAPIRegistrationMarker))
+			}
+		}
+		if rewrote || strictWebAPICache {
 			outHeaders.Del("ETag")
 			outHeaders.Del("Last-Modified")
 			outHeaders.Set("Cache-Control", "no-store")
 		}
+		if strictWebAPICache && !canCacheBody {
+			utils.Warn("[Web API] 模块未能注册 APILoaded，资源=%s；本次响应不缓存", path)
+		}
 	}
-	if cacheable && statusCode == http.StatusOK && len(body) > 0 && len(body) <= 4<<20 {
-		ct := outHeaders.Get("Content-Type")
-		if ct == "" {
-			ct = inferCDNContentType(path)
-			outHeaders.Set("Content-Type", ct)
+	if cacheable && canCacheBody && statusCode == http.StatusOK && len(body) > 0 && len(body) <= 4<<20 {
+		if outHeaders.Get("Content-Type") == "" {
+			outHeaders.Set("Content-Type", inferCDNContentType(path))
 		}
 		if !needsRewrite {
 			outHeaders.Set("Cache-Control", "public, max-age=86400")
@@ -114,7 +137,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		if len(h.rewriteCache) < 256 {
 			h.rewriteCache[path] = cachedCDNResponse{
 				body:        body,
-				contentType: ct,
+				contentType: outHeaders.Get("Content-Type"),
 			}
 		}
 		h.mu.Unlock()

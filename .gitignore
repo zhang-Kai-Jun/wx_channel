@@ -22,6 +22,7 @@ hub_server/docs/
 *.exe
 *.exe~
 wx_channel_darwin_*
+sph_search/mac/sph_search_darwin_*
 *.dll
 *.so
 *.dylib
@@ -124,6 +125,8 @@ download_records.csv
 
 scripts/*
 !scripts/publish-release.ps1
+!scripts/publish-release-darwin.sh
+!scripts/sign-video-channel-darwin.sh
 
 
 help_output.txt

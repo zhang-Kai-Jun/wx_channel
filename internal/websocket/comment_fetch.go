@@ -69,7 +69,7 @@ func (h *Hub) commentFetchClient(req DOMActionBody) (*Client, error) {
 	}
 	if bound && h.clients[binding.client] && binding.client.ctx.Err() == nil {
 		status := binding.client.Status()
-		if status.PagePath == "/web/pages/feed" && status.Href == binding.href && status.PageInstanceID == binding.instance && (binding.work == "" || status.WorkID == binding.work) && (req.PageInstanceID == "" || req.PageInstanceID == binding.instance) && binding.client.SupportsKey("key:channels:dom_action") {
+		if pagePathMatches(status.PagePath, feedPagePath) && status.Href == binding.href && status.PageInstanceID == binding.instance && (binding.work == "" || status.WorkID == binding.work) && (req.PageInstanceID == "" || req.PageInstanceID == binding.instance) && binding.client.SupportsKey("key:channels:dom_action") {
 			if binding.work == "" && status.WorkID != "" {
 				binding.work = status.WorkID
 				h.commentFetchBindings[req.CollectionID] = binding
@@ -82,7 +82,7 @@ func (h *Hub) commentFetchClient(req DOMActionBody) (*Client, error) {
 	var selected *Client
 	for client := range h.clients {
 		status := client.Status()
-		if client.ctx.Err() != nil || !client.SupportsKey("key:channels:dom_action") || status.PagePath != "/web/pages/feed" {
+		if client.ctx.Err() != nil || !client.SupportsKey("key:channels:dom_action") || !pagePathMatches(status.PagePath, feedPagePath) {
 			continue
 		}
 		if bound {

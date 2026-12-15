@@ -52,7 +52,7 @@ type testCDNTransport func(*http.Request) (*http.Response, error)
 func (f testCDNTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestCDNRefetchesAPIBundleAfterAnUnmodifiedResponse(t *testing.T) {
-	proxy := NewCDNProxyHandler(&ScriptHandler{})
+	proxy := NewCDNProxyHandler(&ScriptHandler{platform: "darwin"})
 	count := 0
 	proxy.client.Transport = testCDNTransport(func(req *http.Request) (*http.Response, error) {
 		count++

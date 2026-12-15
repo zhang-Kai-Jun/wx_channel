@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -52,10 +51,13 @@ func NewCDNProxyHandler(scriptHandler *ScriptHandler) *CDNProxyHandler {
 }
 
 func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
+	if h.scriptHandler == nil || h.scriptHandler.targetOS() != "darwin" {
+		return false
+	}
 	if Conn == nil || Conn.Request == nil || Conn.Request.URL == nil {
 		return false
 	}
-	if Conn.Request.Method != http.MethodGet {
+	if Conn.Request.Method != http.MethodGet || Conn.Request.Header.Get("Range") != "" {
 		return false
 	}
 	host := domainpolicy.RequestHost(Conn.Request)
@@ -67,25 +69,24 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		return false
 	}
 
-	needsRewrite := domainpolicy.IsJavaScriptResource(host, path)
+	needsRewrite := h.scriptHandler.isJavaScriptResource(host, path)
 	upstream := *Conn.Request.URL
-	strictWebAPICache := false
-	if needsRewrite && !domainpolicy.IsLiteAppSDKResource(host, path) {
+	strictWebAPICache := needsRewrite && !domainpolicy.IsLiteAppSDKResource(host, path)
+	if strictWebAPICache {
 		query := upstream.Query()
-		versioned := query.Has(webAPICacheKey)
-		strictWebAPICache = runtime.GOOS == "darwin" || versioned
-		if versioned {
+		if query.Has(webAPICacheKey) {
 			query.Del(webAPICacheKey)
 			upstream.RawQuery = query.Encode()
 			utils.Info("[Web API] 收到本次页面的业务模块请求，资源=%s", path)
 		}
 	}
+	cacheKey := upstream.RequestURI()
 	cacheable := needsRewrite || isCacheableStaticCDNPath(path)
 	if cacheable {
 		h.mu.RLock()
-		cached, ok := h.rewriteCache[path]
+		cached, ok := h.rewriteCache[cacheKey]
 		h.mu.RUnlock()
-		if ok {
+		if ok && (!strictWebAPICache || bytes.Contains(cached.body, []byte(webAPIRegistrationMarker))) {
 			headers := http.Header{}
 			headers.Set("Content-Type", cached.contentType)
 			if needsRewrite {
@@ -99,7 +100,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		}
 	}
 
-	targetURL := "https://res.wx.qq.com" + upstream.RequestURI()
+	targetURL := "https://res.wx.qq.com" + cacheKey
 	statusCode, respHeaders, body, err := h.fetchWithRetry(targetURL, Conn.Request.Header, needsRewrite)
 	if err != nil {
 		utils.Warn("[CDN代理] 拉取失败 %s: %v", targetURL, err)
@@ -109,13 +110,10 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	outHeaders := copySafeResponseHeaders(respHeaders)
 	canCacheBody := !strictWebAPICache
 	if needsRewrite && statusCode == http.StatusOK {
-		rewrote := false
-		if h.scriptHandler != nil {
-			if rewritten, ok := h.scriptHandler.RewriteJSBody(host, path, body); ok {
-				body = rewritten
-				rewrote = true
-				canCacheBody = !strictWebAPICache || bytes.Contains(body, []byte(webAPIRegistrationMarker))
-			}
+		rewritten, rewrote := h.scriptHandler.RewriteJSBody(host, path, body)
+		if rewrote {
+			body = rewritten
+			canCacheBody = !strictWebAPICache || bytes.Contains(body, []byte(webAPIRegistrationMarker))
 		}
 		if rewrote || strictWebAPICache {
 			outHeaders.Del("ETag")
@@ -135,7 +133,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		}
 		h.mu.Lock()
 		if len(h.rewriteCache) < 256 {
-			h.rewriteCache[path] = cachedCDNResponse{
+			h.rewriteCache[cacheKey] = cachedCDNResponse{
 				body:        body,
 				contentType: outHeaders.Get("Content-Type"),
 			}

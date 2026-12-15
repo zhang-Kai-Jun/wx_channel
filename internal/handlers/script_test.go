@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ func newScriptResponseTestHandler(t *testing.T) *ScriptHandler {
 
 func TestScriptHandlerModifiedResponseHeaders(t *testing.T) {
 	handler := newScriptResponseTestHandler(t)
+	handler.platform = "windows"
 	for _, scenario := range []struct {
 		path        string
 		contentType string
@@ -99,6 +101,7 @@ func TestScriptHandlerModifiedResponseHeaders(t *testing.T) {
 
 func TestScriptHandlerModuleReferenceWhitespace(t *testing.T) {
 	handler := newScriptResponseTestHandler(t)
+	handler.platform = "windows"
 	for _, whitespace := range []string{"", " ", "  ", "\t", "\n", "\r\n"} {
 		t.Run(strconv.Quote(whitespace), func(t *testing.T) {
 			source := `import {x} from` + whitespace + `"./named.js";import` + whitespace + `"./side.js";` +
@@ -130,7 +133,7 @@ func TestScriptHandlerDecodesAndRewritesEncodedResponses(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	handler := &ScriptHandler{version: "?v=test"}
+	handler := &ScriptHandler{platform: "windows", version: "?v=test"}
 
 	// 测试 HTML 能够被解压缩并注入改写
 	t.Run("HTML_Gzip", func(t *testing.T) {
@@ -265,7 +268,7 @@ if(!globalThis.nativeBooted||api$.finderSearch()!=="native")throw Error("native 
 	}
 }
 
-func TestSkipLiteAppInterception(t *testing.T) {
+func TestWindowsSkipLiteAppInterception(t *testing.T) {
 	handler := NewScriptHandler(
 		&config.Config{Version: "1.0.21"},
 		[]byte("console.log('core');"),
@@ -280,6 +283,8 @@ func TestSkipLiteAppInterception(t *testing.T) {
 		[]byte("console.log('keepAlive');"),
 		"1.0.21",
 	)
+
+	handler.platform = "windows"
 
 	// 1. 测试 301/302 重定向时 Location 自动追加 skipLiteApp=1
 	t.Run("Redirect_Location_Append_SkipLiteApp", func(t *testing.T) {
@@ -299,8 +304,9 @@ func TestSkipLiteAppInterception(t *testing.T) {
 		if !strings.Contains(loc, "skipLiteApp=1") {
 			t.Fatalf("重定向 Location 未能追加 skipLiteApp=1: %s", loc)
 		}
-		if loc != "https://channels.weixin.qq.com/finder-preview/pages/sph?id=AmC9yBjIA8&skipLiteApp=1" {
-			t.Fatalf("重定向 Location 格式错误: %s", loc)
+		parsed, err := url.Parse(loc)
+		if err != nil || parsed.Query().Get("id") != "AmC9yBjIA8" || len(parsed.Query()["skipLiteApp"]) != 1 {
+			t.Fatalf("重定向 Location 丢失作品身份或重复补参: %s", loc)
 		}
 	})
 

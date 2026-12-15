@@ -186,22 +186,7 @@ func (app *App) Run() {
 		assets.KeepAliveJS,
 		app.Version,
 	)
-	app.ScriptHandler.SetLiteAppRuntimeScript(assets.LiteAppRuntimeJS)
-	app.LiteAppHandler = handlers.NewLiteAppHandler(app.ScriptHandler)
-	app.CDNProxyHandler = handlers.NewCDNProxyHandler(app.ScriptHandler)
-
-	// 初始化拦截器
-	app.requestInterceptors = []router.Interceptor{
-		app.LiteAppHandler,
-		app.StaticFileHandler,
-		app.APIRouter,
-		app.APIHandler,
-		app.CommentHandler,
-		app.CDNProxyHandler,
-	}
-	app.responseInterceptors = []router.Interceptor{
-		app.ScriptHandler,
-	}
+	app.configurePageInterceptors(os_env)
 
 	existing, err1 := certificate.CheckCertificate("SunnyNet")
 	if err1 != nil {
@@ -242,9 +227,6 @@ func (app *App) Run() {
 		return
 	}
 	defer app.Sunny.Close()
-
-	runCtx, runCancel := context.WithCancel(context.Background())
-	defer runCancel()
 
 	proxyModeLabel := "进程代理"
 	if os_env == "windows" {
@@ -293,7 +275,7 @@ func (app *App) Run() {
 	}
 
 	// 启动后检查并清理微信 LiteApp SDK 磁盘缓存（确保 libpag.js 经代理注入）
-	liteapp.StartCacheCleanup(runCtx, app.Cfg.Version)
+	liteapp.StartCacheCleanup(context.Background())
 
 	// 2. 立即渲染界面面板 (不再受网络连接阻塞)
 	utils.PrintSeparator()
@@ -301,7 +283,11 @@ func (app *App) Run() {
 	utils.PrintSeparator()
 	utils.PrintLabelValue("⏳", "服务状态", "已启动")
 	utils.PrintLabelValue("🔌", "代理端口", app.Port)
-	utils.PrintLabelValue("📱", "支持平台", "微信视频号 (Web / LiteApp)")
+	supportedPages := "微信视频号"
+	if os_env == "darwin" {
+		supportedPages += " (Web / LiteApp)"
+	}
+	utils.PrintLabelValue("📱", "支持平台", supportedPages)
 
 	utils.LogSystemStart(app.Port, proxyModeLabel)
 
@@ -328,11 +314,9 @@ func (app *App) Run() {
 
 	// 4. 【异步】处理运行说明和连通性检查 (不阻塞主线程)
 	go func() {
-		utils.Info("─────────────────────────────────────────────────────────────────")
-		utils.Info("💡 【微信 4.x LiteApp 注入说明】")
-		utils.Info("已启用 LiteApp 运行时注入（劫持 libpag.js + 缓存清理），无需再使用 skipLiteApp=1。")
-		utils.Info("直接点击 PC 微信左侧栏「视频号」即可自动注入脚本与功能按钮。")
-		utils.Info("─────────────────────────────────────────────────────────────────")
+		for _, message := range pageCompatibilityInstructions(os_env) {
+			utils.Info("%s", message)
+		}
 
 		// 执行连通性自检
 		time.Sleep(1 * time.Second)
@@ -358,7 +342,6 @@ func (app *App) Run() {
 
 	sig := <-signalChan
 	utils.LogSystemShutdown(fmt.Sprintf("收到信号: %v", sig))
-	runCancel()
 
 	// 清理服务
 	if app.RadarService != nil {

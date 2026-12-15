@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -27,6 +26,7 @@ import (
 
 // ScriptHandler JavaScript注入处理器
 type ScriptHandler struct {
+	platform         string
 	coreJS           []byte
 	homeJS           []byte
 	feedJS           []byte
@@ -49,14 +49,9 @@ func (h *ScriptHandler) SetLiteAppRuntimeScript(script []byte) {
 	h.liteAppRuntimeJS = script
 }
 
-// BuildLiteAppBootstrapScripts 构建供 LiteApp 动态加载的整套注入脚本。
-func (h *ScriptHandler) BuildLiteAppBootstrapScripts(path string) string {
-	return h.buildInjectedScripts(path)
-}
-
-// RewriteJSBody 对目标 JS 字节执行 LiteApp 注入或 virtual_svg-icons-register Hook 改写。
+// RewriteJSBody 供普通响应和 CDN 共用：Windows Web 跳转保护、LiteApp 注入及 API Hook。
 func (h *ScriptHandler) RewriteJSBody(host, path string, body []byte) ([]byte, bool) {
-	if domainpolicy.IsLiteAppSDKResource(host, path) {
+	if h.targetOS() == "darwin" && domainpolicy.IsLiteAppSDKResource(host, path) {
 		if len(h.liteAppRuntimeJS) == 0 {
 			return body, false
 		}
@@ -64,8 +59,13 @@ func (h *ScriptHandler) RewriteJSBody(host, path string, body []byte) ([]byte, b
 		utils.Info("[LiteApp] 已向 %s 注入 liteapp_runtime.js", path)
 		return []byte(injected), true
 	}
-	content, changed := h.handleVirtualSvgIcons(path, string(body))
-	if !changed || content == string(body) {
+	if !h.isJavaScriptResource(host, path) {
+		return body, false
+	}
+	content := h.rewriteWindowsJSReferences(string(body))
+	content = h.rewriteWindowsFeedLinks(content)
+	content, _ = h.handleVirtualSvgIcons(path, content)
+	if content == string(body) {
 		return body, false
 	}
 	return []byte(content), true
@@ -110,13 +110,18 @@ func (h *ScriptHandler) Handle(Conn *SunnyNet.HttpConn) (handled bool) {
 		return false
 	}
 
+	if Conn.Response != nil && Conn.Response.StatusCode >= 300 && Conn.Response.StatusCode < 400 {
+		h.rewriteWindowsRedirect(Conn)
+		return false
+	}
+
 	// 只有响应成功且有内容才处理
 	if Conn.Response == nil || Conn.Response.Body == nil {
 		return false
 	}
 	contentType := strings.ToLower(getResponseHeaderCaseInsensitive(Conn.Response.Header, "Content-Type"))
 	canRewrite := (domainpolicy.IsChannelPage(host, path) && strings.Contains(contentType, "text/html")) ||
-		(domainpolicy.IsJavaScriptResource(host, path) && (strings.Contains(contentType, "javascript") || strings.Contains(contentType, "ecmascript")))
+		(h.isJavaScriptResource(host, path) && (strings.Contains(contentType, "javascript") || strings.Contains(contentType, "ecmascript")))
 	if !canRewrite || Conn.Response.StatusCode != http.StatusOK ||
 		getResponseHeaderCaseInsensitive(Conn.Response.Header, "Content-Disposition") != "" ||
 		Conn.Response.ContentLength > maxRewriteBodySize {
@@ -268,7 +273,7 @@ func (h *ScriptHandler) handleHTMLResponse(Conn *SunnyNet.HttpConn, host, path s
 		return false
 	}
 
-	html := string(body)
+	html := h.rewriteWindowsHTMLReferences(string(body))
 	Conn.Response.Header.Set("__debug", "append_script")
 
 	cleanPath := strings.TrimSuffix(path, "/")
@@ -277,7 +282,7 @@ func (h *ScriptHandler) handleHTMLResponse(Conn *SunnyNet.HttpConn, host, path s
 	if isChannelPage {
 		// 根据页面路径注入不同的脚本
 		injectedScripts := h.buildInjectedScripts(cleanPath)
-		if runtime.GOOS == "darwin" && strings.HasPrefix(cleanPath, "/web/pages/") {
+		if h.targetOS() == "darwin" && strings.HasPrefix(cleanPath, "/web/pages/") {
 			updated, importMap, err := versionWebAPIBundle(html)
 			if err != nil {
 				utils.Warn("[Web API] 无法生成模块加载地址，页面=%s: %v", cleanPath, err)
@@ -315,7 +320,7 @@ func (h *ScriptHandler) HandleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 }
 
 func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, path string, rawBody []byte, timing *responseRewriteTiming) bool {
-	if !domainpolicy.IsJavaScriptResource(host, path) {
+	if !h.isJavaScriptResource(host, path) {
 		return false
 	}
 	contentType := strings.ToLower(getResponseHeaderCaseInsensitive(Conn.Response.Header, "Content-Type"))
@@ -330,7 +335,7 @@ func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 		return false
 	}
 
-	if domainpolicy.IsLiteAppSDKResource(host, path) {
+	if h.targetOS() == "darwin" && domainpolicy.IsLiteAppSDKResource(host, path) {
 		if Conn.Request.Method != http.MethodGet {
 			return false
 		}
@@ -353,17 +358,14 @@ func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 	// 保存关键的 JS 文件到本地以便分析
 	h.saveJavaScriptFile(path, body)
 
-	content := string(body)
-
-	// 处理不同的JS文件
-	content, changed := h.handleVirtualSvgIcons(path, content)
-	if !changed || content == string(body) {
+	rewritten, changed := h.RewriteJSBody(host, path, body)
+	if !changed {
 		return false
 	}
 
 	Conn.Response.Header.Set("__debug", "replace_script")
 	cleanModifiedResponseHeaders(Conn)
-	Conn.Response.Body = io.NopCloser(bytes.NewBuffer([]byte(content)))
+	Conn.Response.Body = io.NopCloser(bytes.NewBuffer(rewritten))
 	return true
 }
 
@@ -397,7 +399,7 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 	savePageContentScript := h.getSavePageContentScript()
 
 	// 基础脚本（所有页面都需要）
-	baseScripts := h.getPerformanceDiagnosticsScript() + logPanelScript + mittScript + eventbusScript + utilsScript + apiClientScript + keepAliveScript + coreScript + feedScript + profileScript + searchScript + homeScript + captureUrlScript + savePageContentScript
+	baseScripts := h.getPerformanceDiagnosticsScript() + h.windowsNavigationScript() + logPanelScript + mittScript + eventbusScript + utilsScript + apiClientScript + keepAliveScript + coreScript + feedScript + profileScript + searchScript + homeScript + captureUrlScript + savePageContentScript
 
 	// 根据页面路径决定是否注入特定脚本
 	var pageSpecificScripts string

@@ -1,7 +1,7 @@
-//go:build !darwin && !windows
+//go:build !darwin
 
 package liteapp
 
 import "context"
 
-func StartCacheCleanup(ctx context.Context, fallbackVersion string) {}
+func StartCacheCleanup(context.Context) {}

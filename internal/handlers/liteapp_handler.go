@@ -28,6 +28,9 @@ func NewLiteAppHandler(scriptHandler *ScriptHandler) *LiteAppHandler {
 }
 
 func (h *LiteAppHandler) Handle(Conn *SunnyNet.HttpConn) bool {
+	if h.scriptHandler.targetOS() != "darwin" {
+		return false
+	}
 	if Conn == nil || Conn.Request == nil || Conn.Request.URL == nil {
 		return false
 	}
@@ -64,7 +67,7 @@ func (h *LiteAppHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 			Conn.StopRequest(http.StatusInternalServerError, `{"error":"script handler unavailable"}`, headers)
 			return true
 		}
-		bootstrapHTML := "<html><head>\n" + h.scriptHandler.BuildLiteAppBootstrapScripts(pagePath) + "\n</head><body></body></html>"
+		bootstrapHTML := "<html><head>\n" + h.scriptHandler.buildInjectedScripts(pagePath) + "\n</head><body></body></html>"
 		payload, _ := json.Marshal(map[string]string{"bootstrap": bootstrapHTML})
 		Conn.StopRequest(http.StatusOK, string(payload), headers)
 		return true

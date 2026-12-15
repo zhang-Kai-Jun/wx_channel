@@ -1,3 +1,5 @@
+//go:build darwin
+
 package liteapp
 
 import (
@@ -14,143 +16,16 @@ import (
 	"time"
 
 	"wx_channel/internal/domainpolicy"
-	"wx_channel/internal/utils"
 )
 
 var cacheFilePattern = regexp.MustCompile(`^[0-9a-f]{16}_0$`)
 
-const cacheVersionFilename = ".wxchannels-liteapp-sdk-version"
-
 type cacheCleanupResult struct {
 	matched    int
-	deferred   bool
 	backupDirs []string
 }
 
-func startCacheCleanup(
-	ctx context.Context,
-	version string,
-	profilesRootPath func() (string, error),
-	cacheInUse func(context.Context) (bool, error),
-	prepareForPlatform func(string, func() (bool, error)) (cacheCleanupResult, error),
-) {
-	profilesRoot, err := profilesRootPath()
-	if err != nil {
-		utils.Warn("无法检查微信 LiteApp SDK 缓存：%v", err)
-		return
-	}
-	isRunning := func() (bool, error) { return cacheInUse(ctx) }
-	prepare := func() (cacheCleanupResult, error) {
-		return prepareSDKCacheForVersion(profilesRoot, version, func() (cacheCleanupResult, error) {
-			return prepareForPlatform(profilesRoot, isRunning)
-		})
-	}
-	report := func(result cacheCleanupResult, err error) {
-		for _, backupDir := range result.backupDirs {
-			utils.Info("✓ 已移走微信 LiteApp SDK 缓存，备份：%s", backupDir)
-		}
-		if err != nil && ctx.Err() == nil {
-			utils.Warn("微信 LiteApp SDK 缓存处理未完成：%v", err)
-		}
-	}
-
-	result, err := prepare()
-	report(result, err)
-	if !result.deferred {
-		return
-	}
-	utils.Warn("微信仍在运行。请完全退出微信，应用会自动检查并备份移走 LiteApp SDK 缓存（缓存目录：%s），看到完成提示后再重新打开微信。", profilesRoot)
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				running, err := isRunning()
-				if err != nil {
-					report(cacheCleanupResult{}, err)
-					return
-				}
-				if running {
-					continue
-				}
-				res, err := prepare()
-				report(res, err)
-				if !res.deferred {
-					if err == nil {
-						utils.Info("✓ 微信 LiteApp SDK 缓存检查完成，可以重新打开微信。")
-					}
-					return
-				}
-			}
-		}
-	}()
-}
-
-func prepareSDKCacheForVersion(profilesRoot, version string, prepare func() (cacheCleanupResult, error)) (cacheCleanupResult, error) {
-	version = strings.TrimSpace(version)
-	if version == "" {
-		return cacheCleanupResult{}, errors.New("empty version for LiteApp SDK cache cleanup")
-	}
-	valid, err := isValidCacheDirectory(profilesRoot)
-	if err != nil || !valid {
-		return cacheCleanupResult{}, err
-	}
-	versionPath := filepath.Join(profilesRoot, cacheVersionFilename)
-	file, err := openCacheFile(versionPath)
-	if err != nil && !os.IsNotExist(err) {
-		return cacheCleanupResult{}, err
-	}
-	if err == nil {
-		data, readErr := io.ReadAll(io.LimitReader(file, 4096))
-		closeErr := file.Close()
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return cacheCleanupResult{}, err
-		}
-		if strings.TrimSpace(string(data)) == version {
-			return cacheCleanupResult{}, nil
-		}
-	}
-	result, err := prepare()
-	if err != nil || result.deferred {
-		return result, err
-	}
-	return result, writeCacheVersion(versionPath, version)
-}
-
-func writeCacheVersion(path, version string) error {
-	file, err := os.CreateTemp(filepath.Dir(path), cacheVersionFilename+"-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	if _, err := io.WriteString(file, version+"\n"); err != nil {
-		_ = file.Close()
-		return err
-	}
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
-}
-
-func prepareSDKCacheWhenIdle(profilesRoot string, isRunning func() (bool, error)) (cacheCleanupResult, error) {
-	valid, err := isValidCacheDirectory(profilesRoot)
-	if err != nil || !valid {
-		return cacheCleanupResult{}, err
-	}
-	running, err := isRunning()
-	if err != nil || running {
-		return cacheCleanupResult{deferred: running}, err
-	}
-	return prepareBrowserCache(profilesRoot, isRunning, sdkCacheKeyMatches)
-}
-
-func prepareBrowserCache(profilesRoot string, isRunning func() (bool, error), matchesSimpleKey func([]byte) bool) (cacheCleanupResult, error) {
+func prepareBrowserCache(ctx context.Context, profilesRoot string) (cacheCleanupResult, error) {
 	result := cacheCleanupResult{}
 	profiles, err := os.ReadDir(profilesRoot)
 	if os.IsNotExist(err) {
@@ -211,7 +86,7 @@ func prepareBrowserCache(profilesRoot string, isRunning func() (bool, error), ma
 				continue
 			}
 			cachePath := filepath.Join(cacheDir, file.Name())
-			matches, err := simpleCacheMatches(cachePath, matchesSimpleKey)
+			matches, err := simpleCacheMatches(cachePath)
 			if err != nil {
 				scanErrors = append(scanErrors, fmt.Errorf("read %s: %w", cachePath, err))
 			} else if matches {
@@ -221,19 +96,14 @@ func prepareBrowserCache(profilesRoot string, isRunning func() (bool, error), ma
 	}
 	result.matched = len(candidates)
 	for _, c := range candidates {
-		running, err := isRunning()
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return result, errors.Join(append(scanErrors, err)...)
-		}
-		if running {
-			result.deferred = true
-			break
 		}
 		var backupDir string
 		if c.blockfile {
 			backupDir, err = moveBlockfileCache(c.path)
 		} else {
-			backupDir, err = moveSimpleCache(c.path, matchesSimpleKey)
+			backupDir, err = moveSimpleCache(c.path)
 		}
 		if err != nil {
 			scanErrors = append(scanErrors, err)
@@ -255,7 +125,7 @@ func isValidCacheDirectory(path string) (bool, error) {
 	return info.IsDir() && info.Mode()&os.ModeSymlink == 0, nil
 }
 
-func simpleCacheMatches(path string, matchesKey func([]byte) bool) (bool, error) {
+func simpleCacheMatches(path string) (bool, error) {
 	file, err := openCacheFile(path)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -286,7 +156,7 @@ func simpleCacheMatches(path string, matchesKey func([]byte) bool) (bool, error)
 		}
 		return false, err
 	}
-	return matchesKey(key), nil
+	return darwinCacheKeyMatches(key), nil
 }
 
 func parsedCacheURL(key []byte) *url.URL {
@@ -326,8 +196,8 @@ func darwinCacheKeyMatches(key []byte) bool {
 		!strings.Contains(resourceURL.Path[len(prefix):], "/")
 }
 
-func moveSimpleCache(cachePath string, matchesKey func([]byte) bool) (string, error) {
-	matches, err := simpleCacheMatches(cachePath, matchesKey)
+func moveSimpleCache(cachePath string) (string, error) {
+	matches, err := simpleCacheMatches(cachePath)
 	if err != nil || !matches {
 		return "", err
 	}

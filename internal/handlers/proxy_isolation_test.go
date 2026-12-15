@@ -48,6 +48,7 @@ func TestExternalConsoleAndPrivateAPIPassThrough(t *testing.T) {
 		}
 	}
 	handler := NewAPIHandler(&config.Config{}, websocket.NewHub(nil))
+	handler.platform = "windows"
 	for _, scenario := range []struct {
 		host    string
 		allowed bool

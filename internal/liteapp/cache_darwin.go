@@ -47,16 +47,14 @@ func cacheProfilesRoot() (string, error) {
 }
 
 // StartCacheCleanup 备份移走可能未注入的 LiteApp SDK 和 Web API 模块缓存，再重置 WeChatAppEx。
-func StartCacheCleanup(ctx context.Context, _ string) {
+func StartCacheCleanup(ctx context.Context) {
 	profilesRoot, err := cacheProfilesRoot()
 	if err != nil {
 		utils.Warn("无法定位微信视频号脚本缓存目录：%v", err)
 		return
 	}
 	// macOS 微信会立即重启内置浏览器。先备份命中的条目，再重置进程，使其重新读取磁盘缓存。
-	res, err := prepareBrowserCache(profilesRoot, func() (bool, error) {
-		return false, ctx.Err()
-	}, darwinCacheKeyMatches)
+	res, err := prepareBrowserCache(ctx, profilesRoot)
 	for _, backupDir := range res.backupDirs {
 		utils.Info("✓ 已移走微信视频号脚本缓存，备份：%s", backupDir)
 	}

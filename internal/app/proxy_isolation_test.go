@@ -3,6 +3,7 @@ package app
 import (
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 
 	"wx_channel/internal/router"
@@ -38,7 +39,7 @@ func TestRequestHeadersChangeOnlyForRewriteCandidates(t *testing.T) {
 		rewrite bool
 	}{
 		{"https://channels.weixin.qq.com/web/pages/home", true},
-		{"https://res.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/app.js", true},
+		{"https://res.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/app.js", runtime.GOOS == "windows"},
 		{"https://res.wx.qq.com/other/app.js", false},
 		{"https://channels.weixin.qq.com/cgi-bin/feed", false},
 		{"http://127.0.0.1:2025/__wx_channels_api/health", false},

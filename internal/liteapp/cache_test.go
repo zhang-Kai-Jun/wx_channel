@@ -1,6 +1,9 @@
+//go:build darwin
+
 package liteapp
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"os"
@@ -37,8 +40,13 @@ func TestDarwinRemovesOnlyTargetScriptCache(t *testing.T) {
 	if sdkCacheKeyMatches([]byte("https://" + webBundle)) {
 		t.Fatal("LiteApp-only cleanup selected the Web bundle")
 	}
-	result, err := prepareBrowserCache(profiles, func() (bool, error) { return false, nil }, darwinCacheKeyMatches)
-	if err != nil || result.matched != 2 || len(result.backupDirs) != 2 || result.deferred {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if result, err := prepareBrowserCache(ctx, profiles); !errors.Is(err, context.Canceled) || len(result.backupDirs) != 0 {
+		t.Fatalf("cancelled cache cleanup = %+v, %v", result, err)
+	}
+	result, err := prepareBrowserCache(context.Background(), profiles)
+	if err != nil || result.matched != 2 || len(result.backupDirs) != 2 {
 		t.Fatalf("cache cleanup = %+v, %v", result, err)
 	}
 	for _, name := range []string{"0000000000000001_0", companion, "0000000000000002_0"} {

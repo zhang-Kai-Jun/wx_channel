@@ -38,10 +38,26 @@ func TestRequestHostUsesProxyDestination(t *testing.T) {
 }
 
 func TestSharedCDNIsLimitedToFinderScripts(t *testing.T) {
-	if !IsJavaScriptResource("res.wx.qq.com", "/t/wx_fed/finder/web/finder-preview/res/assets/feed.js") ||
-		IsJavaScriptResource("res.wx.qq.com", "/other/app.js") ||
-		IsChannelPage("channels.weixin.qq.com", "/web/pages-attacker") ||
-		AllowsChannelAPI("res.wx.qq.com") {
+	for _, platform := range []string{"windows", "darwin"} {
+		for _, scenario := range []struct {
+			host, path string
+			want       bool
+		}{
+			{"res.wx.qq.com", "/t/wx_fed/finder/web/finder-preview/res/assets/feed.js", platform == "windows"},
+			{"res.wx.qq.com", "/t/wx_fed/finder/web/web-finder/res/js/virtual_svg-icons-register.test.js", true},
+			{"res.wx.qq.com", "/t/wx_fed/cdn_libs/res/libpag/4.3/libpag.min.js", platform == "darwin"},
+			{"res.wx.qq.com", "/other/app.js", false},
+			{"res.wx.qq.com", "/t/wx_fed/finder-attacker/app.js", false},
+			{"res.wx.qq.com.attacker.test", "/t/wx_fed/finder/app.js", false},
+			{"res.wx.qq.com", "/t/wx_fed/finder/movie.mp4", false},
+		} {
+			if got := IsJavaScriptResourceForPlatform(scenario.host, scenario.path, platform); got != scenario.want {
+				t.Errorf("%s: resource %s%s allowed=%v want=%v", platform, scenario.host, scenario.path, got, scenario.want)
+			}
+		}
+	}
+	// LiteApp bootstrap 使用 res.wx.qq.com 上的私有 API，沿用兼容分支的既有允许范围。
+	if IsChannelPage("channels.weixin.qq.com", "/web/pages-attacker") || !AllowsChannelAPIForPlatform("res.wx.qq.com", "darwin") || AllowsChannelAPIForPlatform("res.wx.qq.com", "windows") {
 		t.Fatal("resource boundary is incorrect")
 	}
 }

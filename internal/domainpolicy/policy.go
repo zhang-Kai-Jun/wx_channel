@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -54,8 +55,12 @@ func IsTargetHost(host string) bool {
 }
 
 func AllowsChannelAPI(host string) bool {
+	return AllowsChannelAPIForPlatform(host, runtime.GOOS)
+}
+
+func AllowsChannelAPIForPlatform(host, platform string) bool {
 	normalized := NormalizeHost(host)
-	return IsLocalHost(normalized) || IsChannelPageHost(normalized) || normalized == "res.wx.qq.com"
+	return IsLocalHost(normalized) || IsChannelPageHost(normalized) || (platform == "darwin" && normalized == "res.wx.qq.com")
 }
 
 func IsLiteAppSDKResource(host, path string) bool {
@@ -77,12 +82,20 @@ func IsChannelPage(host, path string) bool {
 }
 
 func IsJavaScriptResource(host, path string) bool {
+	return IsJavaScriptResourceForPlatform(host, path, runtime.GOOS)
+}
+
+// IsJavaScriptResourceForPlatform 保留 Windows finder Web 资源保护，其他平台沿用现有范围。
+func IsJavaScriptResourceForPlatform(host, path, platform string) bool {
 	if !strings.HasSuffix(strings.ToLower(path), ".js") {
 		return false
 	}
+	if platform == "windows" && NormalizeHost(host) == "res.wx.qq.com" && strings.HasPrefix(path, "/t/wx_fed/finder/") {
+		return true
+	}
 	return IsChannelPageHost(host) ||
 		(NormalizeHost(host) == "res.wx.qq.com" && strings.Contains(path, "/t/wx_fed/finder/web/web-finder/res/js/virtual_svg-icons-register")) ||
-		IsLiteAppSDKResource(host, path)
+		(platform == "darwin" && IsLiteAppSDKResource(host, path))
 }
 
 func MayRewrite(host, path string) bool {

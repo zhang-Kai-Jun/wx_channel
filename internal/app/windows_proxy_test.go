@@ -1,6 +1,7 @@
 package app
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/qtgolang/SunnyNet/SunnyNet"
@@ -20,6 +21,9 @@ func (p *recordingWindowsProxy) SetIeProxy(off bool) bool {
 }
 
 func TestProcessModeNeverChangesSystemProxy(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("需要 Windows 进程驱动环境；跨平台隔离由 TestPlatformPageInterceptorsAndCache 验证")
+	}
 	for _, mode := range []string{"process", "system"} {
 		for _, ready := range []bool{true, false} {
 			proxy := &recordingWindowsProxy{driverReady: ready}

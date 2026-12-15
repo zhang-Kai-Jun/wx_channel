@@ -528,16 +528,18 @@ async function __insert_tools_to_feed_toolbar() {
       var targetOrigin = u.origin === 'https://liteapp.weixin.qq.com' ? 'https://channels.weixin.qq.com' : u.origin;
       if ((u.pathname.includes('/pages/home') || u.origin === 'https://liteapp.weixin.qq.com') && !u.searchParams.get('oid') && currentProfile && currentProfile.id) {
         var videoUrl = targetOrigin + '/web/pages/feed?oid=' + encodeURIComponent(currentProfile.id);
+        if (window.__wx_windows_web_navigation__) videoUrl += '&skipLiteApp=1';
         __copy_to_clipboard(videoUrl);
         return;
       }
       var paramsToKeep = ["oid", "nid", "fromSubPage", "context_id", "eid"];
-      var base = targetOrigin + u.pathname;
+      var base = targetOrigin + (u.origin === "https://liteapp.weixin.qq.com" ? "/web/pages/feed" : u.pathname);
       var filteredParams = new URLSearchParams();
       paramsToKeep.forEach(function (key) {
         var val = u.searchParams.get(key);
         if (val) filteredParams.set(key, val);
       });
+      if (window.__wx_windows_web_navigation__) filteredParams.set("skipLiteApp", "1");
       var qs = filteredParams.toString();
       var trimmedUrl = qs ? (base + "?" + qs) : base;
       __copy_to_clipboard(trimmedUrl);

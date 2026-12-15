@@ -405,7 +405,7 @@ func (h *CommentHandler) sendEmptyResponse(Conn *SunnyNet.HttpConn) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
+	applyCommentCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	headers.Set("__debug", "fake_resp")
 	Conn.StopRequest(200, `{"success":true}`, headers)
 }
@@ -415,7 +415,7 @@ func (h *CommentHandler) sendErrorResponse(Conn *SunnyNet.HttpConn, err error) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
+	applyCommentCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	errorMsg := fmt.Sprintf(`{"success":false,"error":"%s"}`, err.Error())
 	Conn.StopRequest(500, errorMsg, headers)
 }
@@ -425,7 +425,7 @@ func (h *CommentHandler) sendJSONResponse(Conn *SunnyNet.HttpConn, data interfac
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-	applyChannelCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
+	applyCommentCORSHeaders(headers, Conn.Request.Header.Get("Origin"), h.getConfig())
 	body, _ := json.Marshal(data)
 	Conn.StopRequest(200, string(body), headers)
 }

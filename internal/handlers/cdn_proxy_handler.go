@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -26,9 +27,15 @@ type CDNProxyHandler struct {
 }
 
 type cachedCDNResponse struct {
-	body        []byte
-	contentType string
+	body      []byte
+	headers   http.Header
+	variant   http.Header
+	storedAt  time.Time
+	expiresAt time.Time
+	age       time.Duration
 }
+
+var cdnRequestHeaders = []string{"User-Agent", "Referer", "Origin", "Accept", "Accept-Language"}
 
 func NewCDNProxyHandler(scriptHandler *ScriptHandler) *CDNProxyHandler {
 	transport := &http.Transport{
@@ -81,27 +88,22 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		}
 	}
 	cacheKey := upstream.RequestURI()
-	cacheable := needsRewrite || isCacheableStaticCDNPath(path)
-	if cacheable {
-		h.mu.RLock()
-		cached, ok := h.rewriteCache[cacheKey]
-		h.mu.RUnlock()
-		if ok && (!strictWebAPICache || bytes.Contains(cached.body, []byte(webAPIRegistrationMarker))) {
-			headers := http.Header{}
-			headers.Set("Content-Type", cached.contentType)
-			if needsRewrite {
-				headers.Set("Cache-Control", "no-store")
-			} else {
-				headers.Set("Cache-Control", "public, max-age=86400")
-			}
-			headers.Set("Access-Control-Allow-Origin", "*")
-			Conn.StopRequest(http.StatusOK, cached.body, headers)
+	staticResource := needsRewrite || isCacheableStaticCDNPath(path)
+	var store, reuse bool
+	if staticResource {
+		store, reuse = cdnCacheRequest(Conn.Request.Header)
+	}
+	if reuse {
+		now := time.Now()
+		cached, ok := h.cachedResponse(cacheKey, Conn.Request.Header, now)
+		if ok {
+			Conn.StopRequest(http.StatusOK, cached.body, cached.responseHeaders(now))
 			return true
 		}
 	}
 
 	targetURL := "https://res.wx.qq.com" + cacheKey
-	statusCode, respHeaders, body, err := h.fetchWithRetry(targetURL, Conn.Request.Header, needsRewrite)
+	statusCode, respHeaders, body, err := h.fetchWithRetry(Conn.Request.Context(), targetURL, Conn.Request.Header, needsRewrite)
 	if err != nil {
 		utils.Warn("[CDN代理] 拉取失败 %s: %v", targetURL, err)
 		return false
@@ -124,21 +126,16 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 			utils.Warn("[Web API] 模块未能注册 APILoaded，资源=%s；本次响应不缓存", path)
 		}
 	}
-	if cacheable && canCacheBody && statusCode == http.StatusOK && len(body) > 0 && len(body) <= 4<<20 {
-		if outHeaders.Get("Content-Type") == "" {
-			outHeaders.Set("Content-Type", inferCDNContentType(path))
+	if statusCode == http.StatusOK && staticResource && outHeaders.Get("Content-Type") == "" {
+		outHeaders.Set("Content-Type", inferCDNContentType(path))
+	}
+	if store && (statusCode == http.StatusOK || statusCode == http.StatusNotModified) {
+		var cached cachedCDNResponse
+		if statusCode == http.StatusOK && canCacheBody && len(body) > 0 && len(body) <= 4<<20 {
+			cached = newCachedCDNResponse(Conn.Request.Header, respHeaders, outHeaders, body, time.Now())
 		}
-		if !needsRewrite {
-			outHeaders.Set("Cache-Control", "public, max-age=86400")
-		}
-		h.mu.Lock()
-		if len(h.rewriteCache) < 256 {
-			h.rewriteCache[cacheKey] = cachedCDNResponse{
-				body:        body,
-				contentType: outHeaders.Get("Content-Type"),
-			}
-		}
-		h.mu.Unlock()
+		// A 304 has no body and can change the cache policy or Vary fields.
+		h.storeResponse(cacheKey, Conn.Request.Header, cached)
 	}
 
 	Conn.StopRequest(statusCode, body, outHeaders)
@@ -166,16 +163,16 @@ func inferCDNContentType(path string) string {
 	}
 }
 
-func (h *CDNProxyHandler) fetchWithRetry(targetURL string, origHeaders http.Header, skipConditional bool) (int, http.Header, []byte, error) {
+func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, origHeaders http.Header, skipConditional bool) (int, http.Header, []byte, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			return 0, nil, nil, err
 		}
-		for _, k := range []string{"User-Agent", "Referer", "Origin", "Accept", "Accept-Language", "Range"} {
-			if v := origHeaders.Get(k); v != "" {
-				req.Header.Set(k, v)
+		for _, k := range cdnRequestHeaders {
+			for _, v := range origHeaders.Values(k) {
+				req.Header.Add(k, v)
 			}
 		}
 		if !skipConditional {
@@ -188,20 +185,24 @@ func (h *CDNProxyHandler) fetchWithRetry(targetURL string, origHeaders http.Head
 		resp, err := h.client.Do(req)
 		if err != nil {
 			lastErr = err
-			time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
-			continue
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBodySize+1))
-		_ = resp.Body.Close()
-		if readErr != nil {
+		} else {
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBodySize+1))
+			_ = resp.Body.Close()
+			if readErr == nil {
+				if len(body) > maxRewriteBodySize {
+					return 0, nil, nil, errors.New("cdn response exceeds max size")
+				}
+				return resp.StatusCode, resp.Header, body, nil
+			}
 			lastErr = readErr
-			time.Sleep(time.Duration(attempt+1) * 150 * time.Millisecond)
-			continue
 		}
-		if len(body) > maxRewriteBodySize {
-			return 0, nil, nil, errors.New("cdn response exceeds max size")
+		if attempt < 2 {
+			select {
+			case <-ctx.Done():
+				return 0, nil, nil, ctx.Err()
+			case <-time.After(time.Duration(attempt+1) * 150 * time.Millisecond):
+			}
 		}
-		return resp.StatusCode, resp.Header, body, nil
 	}
 	return 0, nil, nil, lastErr
 }

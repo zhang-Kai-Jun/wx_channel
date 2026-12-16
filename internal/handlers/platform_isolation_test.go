@@ -56,7 +56,6 @@ func TestMacCDNCachePreservesMeaningfulQuery(t *testing.T) {
 
 func TestMacCDNDoesNotReuseUnregisteredOrPartialResources(t *testing.T) {
 	proxy := NewCDNProxyHandler(&ScriptHandler{platform: "darwin"})
-	proxy.rewriteCache[webAPITestPath] = cachedCDNResponse{body: []byte("native-only"), contentType: "application/javascript"}
 	requests := 0
 	proxy.client.Transport = testCDNTransport(func(*http.Request) (*http.Response, error) {
 		requests++

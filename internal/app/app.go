@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -124,7 +125,7 @@ func (app *App) initDataStore() error {
 }
 
 // Run 启动应用
-func (app *App) Run() {
+func (app *App) Run() (runErr error) {
 	os_env := runtime.GOOS
 	stopSessionDiagnostics := diagnostics.StartSessionMonitor(func(sample diagnostics.SessionSample) {
 		record, err := json.Marshal(sample)
@@ -142,13 +143,15 @@ func (app *App) Run() {
 	defer signal.Stop(signalChan)
 
 	if err := app.initDataStore(); err != nil {
-		utils.HandleError(err, "初始化采集数据库")
-		return
-	} else {
-		if app.LogInitMsg != "" {
-			utils.Info(app.LogInitMsg)
-			app.LogInitMsg = ""
+		if os_env == "darwin" {
+			return fmt.Errorf("初始化采集数据库: %w", err)
 		}
+		utils.HandleError(err, "初始化采集数据库")
+		return nil
+	}
+	if app.LogInitMsg != "" {
+		utils.Info(app.LogInitMsg)
+		app.LogInitMsg = ""
 	}
 	defer database.Close()
 
@@ -223,8 +226,11 @@ func (app *App) Run() {
 	app.Sunny.SetGoCallback(GlobalHttpCallback, nil, nil, nil)
 	sunnyErr := app.Sunny.Start().Error
 	if sunnyErr != nil {
+		if os_env == "darwin" {
+			return fmt.Errorf("启动代理核心失败: %w", sunnyErr)
+		}
 		utils.LogError("启动代理核心失败: %v", sunnyErr)
-		return
+		return nil
 	}
 	defer app.Sunny.Close()
 
@@ -233,7 +239,7 @@ func (app *App) Run() {
 		changed, err := processproxy.CleanupLegacySystemProxy(app.Port)
 		if err != nil {
 			utils.LogError("%v", err)
-			return
+			return nil
 		}
 		if changed {
 			utils.Info("✓ 已清理指向本服务端口的旧系统代理，保留其他代理设置")
@@ -242,7 +248,7 @@ func (app *App) Run() {
 		cleanup, err := configureWindowsProxy(app.Cfg.ProxyMode, app.Sunny)
 		if err != nil {
 			utils.LogError("%v", err)
-			return
+			return nil
 		}
 		defer cleanup()
 		utils.Info("✓ 视频号进程驱动已就绪，仅接管经路径和归属核验的微信 PID")
@@ -258,24 +264,17 @@ func (app *App) Run() {
 			Hostname: "127.0.0.1",
 			Port:     strconv.Itoa(app.Port),
 		}
-		prevProxySnapshot, snapErr := proxy.CaptureProxySnapshotInMacOS(serviceName)
-		if snapErr != nil {
-			utils.Warn("读取原有 macOS 系统代理状态失败: %v", snapErr)
-		}
-		if err := proxy.EnableProxyInMacOS(macProxySettings); err != nil {
-			utils.LogError("配置 macOS 系统代理失败: %v", err)
-			return
+		restore, err := proxy.EnableProxyInMacOS(macProxySettings)
+		if err != nil {
+			return fmt.Errorf("配置 macOS 系统代理失败: %w", err)
 		}
 		defer func() {
-			if err := proxy.RestoreProxySnapshotInMacOS(prevProxySnapshot, macProxySettings); err != nil {
-				utils.Warn("还原 macOS 系统代理失败: %v", err)
+			if err := restore(); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("还原 macOS 系统代理失败: %w", err))
 			}
 		}()
 		utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
 	}
-
-	// 启动后检查并清理微信 LiteApp SDK 磁盘缓存（确保 libpag.js 经代理注入）
-	liteapp.StartCacheCleanup(context.Background())
 
 	// 2. 立即渲染界面面板 (不再受网络连接阻塞)
 	utils.PrintSeparator()
@@ -297,6 +296,9 @@ func (app *App) Run() {
 
 	wsPort := app.Port + 1
 	go app.startWebSocketServer(wsPort)
+
+	// 微信内置浏览器重启后即可连接服务。
+	liteapp.StartCacheCleanup(context.Background())
 
 	// 启动 Windows 自动独立窗口监听
 	if os_env == "windows" {
@@ -347,6 +349,7 @@ func (app *App) Run() {
 	if app.RadarService != nil {
 		app.RadarService.Stop()
 	}
+	return nil
 }
 
 // GlobalHttpCallback 桥接到单例 app 实例

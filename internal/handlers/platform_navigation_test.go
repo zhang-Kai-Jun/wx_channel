@@ -93,11 +93,16 @@ func TestPlatformNavigationResponseAndCDN(t *testing.T) {
 			requests := 0
 			proxy.client.Transport = testCDNTransport(func(req *http.Request) (*http.Response, error) {
 				requests++
-				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/javascript"}, "ETag": {"native"}}, Body: io.NopCloser(strings.NewReader(feedNavigationSource))}, nil
+				if requests == 2 && req.Header.Get("If-None-Match") != "\"native\"" {
+					t.Fatalf("conditional request did not reach upstream: %q", req.Header.Get("If-None-Match"))
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/javascript"}, "ETag": {"\"native\""}}, Body: io.NopCloser(strings.NewReader(feedNavigationSource))}, nil
 			})
 			for i := 0; i < 2; i++ {
 				request := httptest.NewRequest(http.MethodGet, "https://res.wx.qq.com"+feedBundlePath, nil)
-				request.Header.Set("If-None-Match", "native")
+				if i == 1 {
+					request.Header.Set("If-None-Match", "\"native\"")
+				}
 				conn := &SunnyNet.HttpConn{Type: public.HttpSendRequest, Request: request}
 				if !proxy.Handle(conn) {
 					t.Fatal("CDN response unhandled")
@@ -108,9 +113,14 @@ func TestPlatformNavigationResponseAndCDN(t *testing.T) {
 					t.Fatalf("CDN request %d lost platform policy: %s", i, body)
 				}
 			}
-			if requests != 1 {
+			if requests != 2 {
+				t.Fatalf("expected cache revalidation, requests=%d", requests)
+			}
+			cached := &SunnyNet.HttpConn{Type: public.HttpSendRequest, Request: httptest.NewRequest(http.MethodGet, "https://res.wx.qq.com"+feedBundlePath, nil)}
+			if !proxy.Handle(cached) || requests != 2 {
 				t.Fatalf("expected static resource cache hit, requests=%d", requests)
 			}
+			cached.Response.Body.Close()
 		})
 	}
 }

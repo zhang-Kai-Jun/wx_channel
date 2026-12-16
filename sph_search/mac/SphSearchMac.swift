@@ -62,6 +62,14 @@ func fail(_ step: Int, _ code: Int, _ errName: String, _ msg: String, _ detail: 
     ), exitCode: 1)
 }
 
+func emitReady(clientCount: Int, pagePath: String) -> Never {
+    emitAndExit(LaunchResult(
+        success: true, code: 0, error: nil, failedStep: 0,
+        message: "视频号窗口已就绪", detail: "", windowHwnd: "0xMAC",
+        clientCount: clientCount, pagePath: pagePath, durationMs: 0
+    ), exitCode: 0)
+}
+
 func findWeChatPID() -> pid_t? {
     for app in NSWorkspace.shared.runningApplications {
         if app.bundleIdentifier == "com.tencent.xinWeChat" || app.localizedName == "微信" || app.localizedName == "WeChat" {
@@ -177,39 +185,118 @@ func clickAt(_ pt: CGPoint) {
 func directSession() -> URLSession {
     let cfg = URLSessionConfiguration.ephemeral
     cfg.connectionProxyDictionary = [:]
-    cfg.timeoutIntervalForRequest = 12
     return URLSession(configuration: cfg)
 }
 
-func httpJSON(session: URLSession, url: String, method: String = "GET", body: [String: Any]? = nil) -> [String: Any]? {
-    guard let u = URL(string: url) else { return nil }
+struct HealthStatus: Decodable {
+    let clientCount: Int
+    let apiReady: Bool
+    let clientPagePath: String
+    let clientStatuses: [Page]
+
+    struct Page: Decodable {
+        let pagePath: String
+        let apiReady: Bool
+        let instance: String
+        let href: String
+
+        enum CodingKeys: String, CodingKey {
+            case pagePath = "page_path"
+            case apiReady = "api_ready"
+            case instance = "page_instance_id"
+            case href
+        }
+    }
+
+    var ready: Bool { clientCount > 0 && apiReady }
+
+    func readyTarget(_ target: URLComponents, excluding earlier: Set<String>) -> Page? {
+        clientStatuses.first { page in
+            page.apiReady && !page.instance.isEmpty && !earlier.contains(page.instance) &&
+                matchesTarget(target, href: page.href)
+        }
+    }
+}
+
+func channelRoute(_ url: URLComponents) -> String? {
+    let path = url.path.split(separator: "/")
+    let routes = ["home", "feed", "profile", "s"]
+    guard let page = path.last, routes.contains(String(page)) else { return nil }
+    if url.host == "channels.weixin.qq.com", path.count == 3, path[0] == "web", path[1] == "pages" {
+        return String(page)
+    }
+    if url.host == "liteapp.weixin.qq.com", path.count == 6,
+       path[0] == "a", path[1] == "finder", path[3] == "pages", path[4] == "lite" {
+        return String(page)
+    }
+    return nil
+}
+
+func matchesTarget(_ target: URLComponents, href: String) -> Bool {
+    guard let actual = URLComponents(string: href), ["http", "https"].contains(actual.scheme ?? "") else {
+        return false
+    }
+    let targetQuery = target.queryItems ?? []
+    let actualQuery = actual.queryItems ?? []
+    if let route = channelRoute(target) {
+        guard channelRoute(actual) == route, target.port == nil || actual.port == target.port,
+              target.fragment == nil || actual.fragment == target.fragment else { return false }
+        if targetQuery.contains(where: { $0.name == "skipLiteApp" && $0.value == "1" }),
+           actual.host != "channels.weixin.qq.com" {
+            return false
+        }
+        return targetQuery.filter { $0.name != "skipLiteApp" && $0.name != "fromSubPage" }.allSatisfy { expected in
+            actualQuery.contains { $0.name.lowercased() == expected.name.lowercased() && $0.value == expected.value }
+        }
+    }
+    return actual.scheme == target.scheme && actual.host == target.host && actual.port == target.port &&
+        actual.path == target.path && actual.fragment == target.fragment &&
+        targetQuery.allSatisfy { actualQuery.contains($0) }
+}
+
+// The response is read only after the URLSession callback signals completion.
+final class HTTPResult: @unchecked Sendable {
+    var data: Data?
+}
+
+func httpJSON<Response: Decodable>(
+    session: URLSession, url: String, deadline: TimeInterval, method: String = "GET", body: [String: String]? = nil
+) -> Response? {
+    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+    guard remaining > 0, let u = URL(string: url) else { return nil }
     var req = URLRequest(url: u)
     req.httpMethod = method
+    req.timeoutInterval = min(remaining, 12)
     if let body = body {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
     }
     let sem = DispatchSemaphore(value: 0)
-    var parsed: [String: Any]? = nil
-    session.dataTask(with: req) { data, _, err in
-        if err == nil, let data = data,
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            parsed = obj
+    let result = HTTPResult()
+    let task = session.dataTask(with: req) { data, response, err in
+        if err == nil, let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status) {
+            result.data = data
         }
         sem.signal()
-    }.resume()
-    sem.wait()
-    return parsed
+    }
+    task.resume()
+    guard sem.wait(timeout: .now() + req.timeoutInterval) == .success else {
+        task.cancel()
+        return nil
+    }
+    return result.data.flatMap { try? JSONDecoder().decode(Response.self, from: $0) }
 }
 
-func queryHealth(session: URLSession) -> (count: Int, apiReady: Bool, pagePath: String) {
-    guard let h = httpJSON(session: session, url: "http://127.0.0.1:2025/__wx_channels_api/health") else {
-        return (0, false, "")
+func queryHealth(session: URLSession, deadline: TimeInterval) -> HealthStatus? {
+    httpJSON(session: session, url: "http://127.0.0.1:2025/__wx_channels_api/health",
+             deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 2))
+}
+
+func pauseBeforePolling(deadline: TimeInterval) {
+    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+    if remaining > 0 {
+        Thread.sleep(forTimeInterval: min(0.5, remaining))
     }
-    let count = (h["clientCount"] as? Int) ?? (h["clients"] as? Int) ?? 0
-    let apiReady = (h["apiReady"] as? Bool) ?? false
-    let pagePath = (h["clientPagePath"] as? String) ?? ""
-    return (count, apiReady, pagePath)
 }
 
 // === 步骤 0: 校验微信运行与 macOS 辅助功能权限 ===
@@ -248,8 +335,8 @@ if checkLoginOnly {
 let session = directSession()
 
 // === 步骤 1: 若尚未连上视频号 WS，则唤起微信并通过「窗口 -> 朋友圈 -> 点击视频号」打开 ===
-var health = queryHealth(session: session)
-if health.count == 0 || !health.apiReady {
+var health = queryHealth(session: session, deadline: ProcessInfo.processInfo.systemUptime + 2)
+if health?.ready != true {
     activateWeChat()
     usleep(500_000)
 
@@ -265,60 +352,58 @@ if health.count == 0 || !health.apiReady {
     // 微信 4.x Mac 版左侧「发现」列表中「视频号」位于第 2 项
     clickAt(CGPoint(x: winRect.origin.x + 150, y: winRect.origin.y + 125))
 
-    // 轮询等待 WebSocket 客户端就绪（最多 40 秒，第 15 秒未连上时重试点击一次）
-    for i in 1...80 {
-        health = queryHealth(session: session)
-        if health.count > 0 && health.apiReady {
+    let deadline = ProcessInfo.processInfo.systemUptime + 40
+    let retryTime = deadline - 25
+    var retried = false
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        health = queryHealth(session: session, deadline: deadline)
+        if health?.ready == true {
             break
         }
-        if i == 30, let retryRect = getMainWeChatWindowRect(pid: pid) {
-            clickAt(CGPoint(x: retryRect.origin.x + 150, y: retryRect.origin.y + 125))
+        if !retried, ProcessInfo.processInfo.systemUptime >= retryTime,
+           ProcessInfo.processInfo.systemUptime < deadline {
+            retried = true
+            if let retryRect = getMainWeChatWindowRect(pid: pid) {
+                clickAt(CGPoint(x: retryRect.origin.x + 150, y: retryRect.origin.y + 125))
+            }
         }
-        usleep(500_000)
+        pauseBeforePolling(deadline: deadline)
     }
 }
 
-if health.count == 0 || !health.apiReady {
+guard let readyHealth = health, readyHealth.ready else {
     fail(2, 3001, "WS_NOT_READY", "等待视频号页面连接超时", "video_channel 服务未收到已就绪的视频号页面连接")
 }
 
 // === 步骤 2: 与 Windows SphSearch.cs 对齐，始终通过 open_mac_link 打开目标链接（默认 /web/pages/feed?skipLiteApp=1） ===
 let trimmed = targetURL.trimmingCharacters(in: .whitespacesAndNewlines)
 if !trimmed.isEmpty {
-    let beforeCount = health.count
-    guard let resp = httpJSON(
+    guard let target = URLComponents(string: trimmed), let host = target.host, !host.isEmpty,
+          ["http", "https"].contains(target.scheme ?? "") else {
+        fail(3, 4001, "OPEN_MAC_LINK_FAILED", "目标链接无效", trimmed)
+    }
+    struct OpenResponse: Decodable { let success: Bool }
+    let deadline = ProcessInfo.processInfo.systemUptime + 20
+    let earlier = Set(readyHealth.clientStatuses.filter { matchesTarget(target, href: $0.href) }.map(\.instance))
+    let reply: OpenResponse? = httpJSON(
         session: session,
         url: "http://127.0.0.1:2025/__wx_channels_api/action",
+        deadline: deadline,
         method: "POST",
         body: ["action": "open_mac_link", "url": trimmed]
-    ), (resp["success"] as? Bool) == true else {
+    )
+    guard reply?.success == true else {
         fail(3, 4001, "OPEN_MAC_LINK_FAILED", "下发 open_mac_link 打开目标链接失败", trimmed)
     }
 
-    // 等待新页面连接就绪（最多 20 秒）
-    for _ in 1...40 {
-        usleep(500_000)
-        let cur = queryHealth(session: session)
-        if cur.count > beforeCount && cur.apiReady {
-            health = cur
-            break
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        if let latest = queryHealth(session: session, deadline: deadline),
+           let page = latest.readyTarget(target, excluding: earlier) {
+            emitReady(clientCount: latest.clientCount, pagePath: page.pagePath)
         }
-        if cur.apiReady && cur.pagePath != health.pagePath && !cur.pagePath.isEmpty {
-            health = cur
-            break
-        }
+        pauseBeforePolling(deadline: deadline)
     }
+    fail(3, 4002, "MAC_TARGET_NOT_READY", "等待目标视频号页面就绪超时", trimmed)
 }
 
-emitAndExit(LaunchResult(
-    success: true,
-    code: 0,
-    error: nil,
-    failedStep: 0,
-    message: "视频号窗口已就绪",
-    detail: "",
-    windowHwnd: "0xMAC",
-    clientCount: health.count,
-    pagePath: health.pagePath,
-    durationMs: 0
-), exitCode: 0)
+emitReady(clientCount: readyHealth.clientCount, pagePath: readyHealth.clientPagePath)

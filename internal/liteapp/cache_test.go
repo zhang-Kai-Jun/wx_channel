@@ -65,3 +65,24 @@ func TestDarwinRemovesOnlyTargetScriptCache(t *testing.T) {
 		}
 	}
 }
+
+func TestWeChatAppExRestartFindsOnlyTheCacheOwnersBrowser(t *testing.T) {
+	const processes = `
+ 10 1 502 /Applications/WeChat.app/Contents/MacOS/WeChat
+ 11 10 502 /Applications/WeChat.app/Contents/Frameworks/WeChatAppEx.app/Contents/MacOS/WeChatAppEx
+ 20 1 501 /Applications/WeChat.app/Contents/MacOS/WeChat
+ 21 20 501 /Applications/WeChat.app/Contents/Frameworks/WeChatAppEx.app/Contents/MacOS/WeChatAppEx
+ 22 21 501 /Applications/WeChat.app/Contents/Frameworks/WeChatAppEx.app/Contents/MacOS/WeChatAppEx Helper
+ 23 20 501 /tmp/WeChatAppEx
+ 24 1 501 /Applications/WeChat.app/Contents/Frameworks/WeChatAppEx.app/Contents/MacOS/WeChatAppEx
+`
+	if pid := findWeChatAppExPID(processes, "501"); pid != 21 {
+		t.Fatalf("process selected: %d, want 21", pid)
+	}
+	if pid := findWeChatAppExPID(processes, "503"); pid != 0 {
+		t.Fatalf("selected a process owned by a different user: %d", pid)
+	}
+	if pid := findWeChatAppExPID(processes+"\n 30 1 501 /Applications/Other Copy/WeChat.app/Contents/MacOS/WeChat", "501"); pid != 0 {
+		t.Fatalf("selected an ambiguous WeChat instance: %d", pid)
+	}
+}

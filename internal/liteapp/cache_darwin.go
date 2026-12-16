@@ -4,56 +4,105 @@ package liteapp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
+	"path"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"wx_channel/internal/utils"
 )
 
-// wechatCacheInUse 仅检测占用 radium 浏览器缓存的 WeChatAppEx 子进程。
-func wechatCacheInUse(ctx context.Context) (bool, error) {
+type wechatProcess struct {
+	parent int
+	path   string
+}
+
+var processLine = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$`)
+
+// wechatAppExPID limits the restart to the browser process of the selected user's WeChat instance.
+func wechatAppExPID(ctx context.Context, uid string) (int, error) {
 	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	err := exec.CommandContext(checkCtx, "pgrep", "-x", "WeChatAppEx.*").Run()
-	if checkCtx.Err() != nil {
-		return false, checkCtx.Err()
-	}
-	if err == nil {
-		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return false, nil
-	}
-	return false, fmt.Errorf("检查 WeChatAppEx 进程失败: %w", err)
-}
-
-func forceRestartWeChatAppEx(ctx context.Context) {
-	stopCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	_ = exec.CommandContext(stopCtx, "pkill", "-9", "-x", "WeChatAppEx.*").Run()
-}
-
-func cacheProfilesRoot() (string, error) {
-	homeDir, err := os.UserHomeDir()
+	output, err := exec.CommandContext(checkCtx, "/bin/ps", "-axww", "-o", "pid=,ppid=,uid=,comm=").Output()
 	if err != nil {
-		return "", err
+		return 0, fmt.Errorf("检查 WeChatAppEx 进程失败: %w", err)
 	}
-	return filepath.Join(homeDir, "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "app_data", "radium", "web", "profiles"), nil
+	return findWeChatAppExPID(string(output), uid), nil
 }
 
-// StartCacheCleanup 备份移走可能未注入的 LiteApp SDK 和 Web API 模块缓存，再重置 WeChatAppEx。
+func findWeChatAppExPID(processes, uid string) int {
+	owned := make(map[int]wechatProcess)
+	mainPID := 0
+	bundlePrefix := ""
+	for _, line := range strings.Split(processes, "\n") {
+		fields := processLine.FindStringSubmatch(line)
+		if len(fields) == 0 || fields[3] != uid {
+			continue
+		}
+		pid, _ := strconv.Atoi(fields[1])
+		parent, _ := strconv.Atoi(fields[2])
+		executable := strings.TrimSpace(fields[4])
+		if pid <= 0 || !path.IsAbs(executable) {
+			continue
+		}
+		owned[pid] = wechatProcess{parent: parent, path: executable}
+		if strings.HasSuffix(executable, "/WeChat.app/Contents/MacOS/WeChat") {
+			if mainPID != 0 {
+				return 0
+			}
+			mainPID = pid
+			bundlePrefix = strings.TrimSuffix(executable, "MacOS/WeChat")
+		}
+	}
+	if mainPID == 0 {
+		return 0
+	}
+	browserPID := 0
+	for pid, process := range owned {
+		if !strings.HasPrefix(process.path, bundlePrefix) || path.Base(process.path) != "WeChatAppEx" {
+			continue
+		}
+		for parent := process.parent; parent > 1; {
+			if parent == mainPID {
+				if browserPID != 0 {
+					return 0
+				}
+				browserPID = pid
+				break
+			}
+			ancestor, ok := owned[parent]
+			if !ok || ancestor.parent == parent {
+				break
+			}
+			parent = ancestor.parent
+		}
+	}
+	return browserPID
+}
+
+func cacheUser() (*user.User, error) {
+	if uid := os.Getenv("SUDO_UID"); os.Geteuid() == 0 && uid != "" {
+		return user.LookupId(uid)
+	}
+	return user.Current()
+}
+
+// StartCacheCleanup restarts WeChatAppEx only after moving matching cache entries successfully.
 func StartCacheCleanup(ctx context.Context) {
-	profilesRoot, err := cacheProfilesRoot()
+	owner, err := cacheUser()
 	if err != nil {
 		utils.Warn("无法定位微信视频号脚本缓存目录：%v", err)
 		return
 	}
-	// macOS 微信会立即重启内置浏览器。先备份命中的条目，再重置进程，使其重新读取磁盘缓存。
+	profilesRoot := filepath.Join(owner.HomeDir, "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "app_data", "radium", "web", "profiles")
+
 	res, err := prepareBrowserCache(ctx, profilesRoot)
 	for _, backupDir := range res.backupDirs {
 		utils.Info("✓ 已移走微信视频号脚本缓存，备份：%s", backupDir)
@@ -61,8 +110,25 @@ func StartCacheCleanup(ctx context.Context) {
 	if err != nil && ctx.Err() == nil {
 		utils.Warn("微信视频号脚本缓存处理未完成：%v", err)
 	}
-	if running, runErr := wechatCacheInUse(ctx); runErr == nil && running {
-		utils.Info("✓ 正在重置微信内置浏览器进程 (WeChatAppEx) 以刷新注入，不会退出微信主程序...")
-		forceRestartWeChatAppEx(ctx)
+	if err != nil || len(res.backupDirs) == 0 || ctx.Err() != nil {
+		return
 	}
+	pid, err := wechatAppExPID(ctx, owner.Uid)
+	if err != nil {
+		utils.Warn("%v", err)
+		return
+	}
+	if pid == 0 || ctx.Err() != nil {
+		return
+	}
+	process, err := os.FindProcess(pid)
+	if err == nil {
+		defer process.Release()
+		err = process.Signal(syscall.SIGTERM)
+	}
+	if err != nil {
+		utils.Warn("重置微信内置浏览器失败：%v", err)
+		return
+	}
+	utils.Info("✓ 已请求重启微信内置浏览器 (WeChatAppEx) 以刷新注入")
 }

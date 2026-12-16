@@ -546,7 +546,8 @@ func (h *APIHandler) HandleDOMAction(Conn *SunnyNet.HttpConn) {
 		headers := http.Header{"Content-Type": {"application/json"}}
 		h.setCORSHeadersFromConn(Conn, headers)
 		if err != nil {
-			accepted := h.domActionHub.GetCommentSnapshotStatus(req.TaskID) != nil
+			status := h.domActionHub.GetCommentSnapshotStatus(req.TaskID)
+			accepted := status != nil && status.StopReason != websocket.SnapshotStartRejected
 			data, _ := json.Marshal(map[string]interface{}{"success": false, "accepted": accepted, "message": err.Error()})
 			Conn.StopRequest(409, string(data), headers)
 			return

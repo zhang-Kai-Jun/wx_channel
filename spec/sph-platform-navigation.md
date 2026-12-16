@@ -26,3 +26,7 @@ Mac CDN 缓存按有效资源 URL 区分，只去掉核心模块的刷新参数�
 Windows 进程驱动和绝对路径测试在 Mac 按平台跳过。此前完整 Windows 交叉编译受 SunnyNet 与本机 MinGW 头文件的重复定义阻断。仍需在 Windows 微信搜索「旅游」，读取首条作品或评论并继续处理第二条，在 Mac 微信验证详情采集和链接打开。
 
 本轮源码清理未重新发布。已在 TOS 发布的 Mac 服务 1.0.27 为清理前的构建。
+
+## 评论快照启动回执
+
+携带 collection_id 的 trigger_comment_snapshot 必须区分明确拒绝和未收到有效回执。页面明确拒绝启动时，记录 start_rejected、保留拒绝原因并返回 HTTP 409，success 和 accepted 均为 false。同一任务重复请求不得再次派发或改报成功。无法确认回执时保留任务归属，允许按原任务号查询或停止，不把它当作已确认拒绝。无 collection_id 的旧接口保持原行为。

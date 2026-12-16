@@ -68,3 +68,44 @@ func TestSnapshotStopRequiresPageAcknowledgement(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotStartRequiresAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reply    string
+		rejected bool
+	}{
+		{"refused", `{"success":false,"message":"作品身份已变化"}`, true},
+		{"malformed", `{`, false},
+		{"missing_success", `{}`, false},
+		{"null_success", `{"success":null}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHub(nil)
+			feed := navigationClient(h, "/web/pages/feed", 1, 0)
+			feed.href = "https://channels.weixin.qq.com/web/pages/feed?oid=a"
+			h.clients[feed] = true
+			req := DOMActionBody{CollectionID: "a", TaskID: "snap", URL: feed.href}
+			start := func() error { return h.StartCommentSnapshot(req) }
+			err := navigationReply(t, h, feed, "start_comment_snapshot", tc.reply, start)
+			if err == nil {
+				t.Fatal("unconfirmed snapshot reported as started")
+			}
+			status := h.GetCommentSnapshotStatus(req.TaskID)
+			if status == nil || status.Success || status.Done != tc.rejected || status.Stopped != tc.rejected {
+				t.Fatalf("unexpected snapshot state: %+v", status)
+			}
+			if tc.rejected {
+				if status.StopReason != "start_rejected" || status.Message != "作品身份已变化" {
+					t.Fatalf("lost rejection details: %+v", status)
+				}
+			}
+			if again := start(); again == nil || again.Error() != err.Error() {
+				t.Fatalf("retry did not preserve start error: %v", again)
+			}
+			if len(feed.send) != 0 {
+				t.Fatal("duplicate request dispatched again")
+			}
+		})
+	}
+}

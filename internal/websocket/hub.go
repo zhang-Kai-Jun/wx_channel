@@ -1057,6 +1057,7 @@ type FetchCommentsData struct {
 // CommentSnapshotStatus 评论快照采集状态
 // 用于 Node.js 轮询等待浏览器完成采集
 type CommentSnapshotStatus struct {
+	startPending   bool   // 只在等待页面启动回执时为 true，不对外序列化
 	CollectionID   string `json:"collection_id,omitempty"`
 	PageInstanceID string `json:"page_instance_id,omitempty"`
 	URL            string `json:"url,omitempty"`

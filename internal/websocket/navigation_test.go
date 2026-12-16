@@ -18,6 +18,13 @@ func navigationClient(h *Hub, page string, order uint64, load int) *Client {
 
 func checkNavigationDispatch(t *testing.T, h *Hub, expected *Client, action string, call func() error) {
 	t.Helper()
+	if err := navigationReply(t, h, expected, action, `{"success":true}`, call); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func navigationReply(t *testing.T, h *Hub, expected *Client, action, reply string, call func() error) error {
+	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- call() }()
 	select {
@@ -34,15 +41,13 @@ func checkNavigationDispatch(t *testing.T, h *Hub, expected *Client, action stri
 		if !ok || body["action"] != action {
 			t.Fatalf("wrong action: %+v", req.Body)
 		}
-		h.SubmitResponse(APICallResponse{ID: req.ID, Data: json.RawMessage(`{"success":true}`)})
+		h.SubmitResponse(APICallResponse{ID: req.ID, Data: json.RawMessage(reply)})
 	case err := <-done:
 		t.Fatalf("call ended without dispatch: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("command was not sent to expected page")
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	return <-done
 }
 
 func TestManualNavigationAndTaskNavigationUseSeparateSelectors(t *testing.T) {

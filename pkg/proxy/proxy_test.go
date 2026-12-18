@@ -11,9 +11,12 @@ import (
 )
 
 type testNetworkSetup struct {
-	proxies map[string]networkProxyInfo
-	bypass  []string
-	fail    func([]string) error
+	proxies       map[string]networkProxyInfo
+	bypass        []string
+	autoURL       string
+	autoEnabled   bool
+	autoDiscovery bool
+	fail          func([]string) error
 }
 
 func newTestNetworkSetup() *testNetworkSetup {
@@ -31,6 +34,24 @@ func (n *testNetworkSetup) run(args ...string) (string, error) {
 		}
 	}
 	switch args[0] {
+	case "-getproxyautodiscovery":
+		state := "Off"
+		if n.autoDiscovery {
+			state = "On"
+		}
+		return "Auto Proxy Discovery: " + state + "\n", nil
+	case "-getautoproxyurl":
+		state := "No"
+		if n.autoEnabled {
+			state = "Yes"
+		}
+		return fmt.Sprintf("URL: %s\nEnabled: %s\n", n.autoURL, state), nil
+	case "-setautoproxyurl":
+		n.autoURL = args[2]
+		return "", nil
+	case "-setautoproxystate":
+		n.autoEnabled = args[2] == "on"
+		return "", nil
 	case "-getproxybypassdomains":
 		return strings.Join(n.bypass, "\n"), nil
 	case "-setproxybypassdomains":

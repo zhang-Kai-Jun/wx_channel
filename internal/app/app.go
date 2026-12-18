@@ -217,6 +217,15 @@ func (app *App) Run() (runErr error) {
 	} else {
 		utils.Info("✓ 证书已存在，无需重新安装。")
 	}
+	if os_env == "darwin" {
+		trusted, err := certificate.CheckCertificate("SunnyNet")
+		if err != nil {
+			return fmt.Errorf("视频号证书信任验证失败，未启用系统代理: %w", err)
+		}
+		if !trusted {
+			return fmt.Errorf("视频号证书未受 macOS 信任，未启用系统代理")
+		}
+	}
 
 	// 1. 立即启动核心驱动
 	var stopUpstreamRelay func()
@@ -264,7 +273,7 @@ func (app *App) Run() (runErr error) {
 			Hostname: "127.0.0.1",
 			Port:     strconv.Itoa(app.Port),
 		}
-		restore, err := proxy.EnableProxyInMacOS(macProxySettings)
+		restore, err := proxy.EnableSelectiveProxyInMacOS(macProxySettings)
 		if err != nil {
 			return fmt.Errorf("配置 macOS 系统代理失败: %w", err)
 		}

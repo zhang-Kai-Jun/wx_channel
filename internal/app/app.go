@@ -232,7 +232,7 @@ func (app *App) Run() (runErr error) {
 	app.upstreamProxyURL, stopUpstreamRelay = startMacUpstreamRelay()
 	defer stopUpstreamRelay()
 
-	app.Sunny.SetGoCallback(GlobalHttpCallback, nil, nil, nil)
+	app.Sunny.SetGoCallback(GlobalHttpCallback, liteAppTCPCallback(), nil, nil)
 	sunnyErr := app.Sunny.Start().Error
 	if sunnyErr != nil {
 		if os_env == "darwin" {

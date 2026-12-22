@@ -1,5 +1,7 @@
 module wx_channel
 
+replace github.com/qtgolang/SunnyNet => ./third_party/sunnynet
+
 go 1.23.0
 
 toolchain go1.24.3

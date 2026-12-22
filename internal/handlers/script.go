@@ -95,6 +95,9 @@ func (h *ScriptHandler) getConfig() *config.Config {
 
 // Handle implements router.Interceptor
 func (h *ScriptHandler) Handle(Conn *SunnyNet.HttpConn) (handled bool) {
+	if h.targetOS() == "darwin" {
+		h.logMacPageError(Conn)
+	}
 
 	if Conn == nil || Conn.Type != sunnyPublic.HttpResponseOK {
 		return false
@@ -381,6 +384,11 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 
 	// API 客户端脚本 - 必须在其他脚本之前加载
 	apiClientScript := fmt.Sprintf(`<script>%s</script>`, string(h.apiClientJS))
+	if h.targetOS() == "darwin" {
+		apiClientScript = strings.Replace(apiClientScript, "var el = validCards[cardIndex];", "var el = validCards[cardIndex]; perfLog('navigation_card_selected', { index: cardIndex, cards: validCards.length, connected: el.isConnected });", 1)
+		apiClientScript = strings.Replace(apiClientScript, "el.click();", "try { perfLog('navigation_click', { index: cardIndex, connected: el.isConnected }); el.click(); perfLog('navigation_click_returned', { index: cardIndex }); } catch (clickError) { perfLog('navigation_click_failed', { index: cardIndex, error_name: clickError.name }); throw clickError; }", 1)
+		apiClientScript = strings.Replace(apiClientScript, "console.error('[API客户端] 未找到索引 ' + cardIndex", "perfLog('navigation_card_missing', { index: cardIndex, cards: validCards.length }); console.error('[API客户端] 未找到索引 ' + cardIndex", 1)
+	}
 
 	// 页面保活脚本 - 防止页面休眠
 	keepAliveScript := fmt.Sprintf(`<script>%s</script>`, string(h.keepAliveJS))
@@ -395,8 +403,14 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 	// 捕获URL脚本 - 所有页面都需要
 	captureUrlScript := h.getCaptureUrlScript()
 
-	// 保存页面内容脚本 - 所有页面都需要（用于保存快照）
-	savePageContentScript := h.getSavePageContentScript()
+	// Mac 仅在明确启用页面快照时注入保存脚本，避免无用的整页上传触发代理 TCP 降级。
+	// Windows 保持现有注入行为。
+	var savePageContentScript string
+	if h.targetOS() != "darwin" {
+		savePageContentScript = h.getSavePageContentScript()
+	} else if cfg := h.getConfig(); cfg != nil && cfg.SavePageSnapshot {
+		savePageContentScript = h.getMacSavePageContentScript()
+	}
 
 	// 基础脚本（所有页面都需要）
 	baseScripts := h.getPerformanceDiagnosticsScript() + h.windowsNavigationScript() + logPanelScript + mittScript + eventbusScript + utilsScript + apiClientScript + keepAliveScript + coreScript + feedScript + profileScript + searchScript + homeScript + captureUrlScript + savePageContentScript
@@ -576,6 +590,39 @@ func (h *ScriptHandler) getSavePageContentScript() string {
 		window.__wx_trigger_save_page(2000);
 	}, 8000);
 	</script>`
+}
+
+// getMacSavePageContentScript 在启用快照时限制请求体大小，避免 SunnyNet 将超限连接降级为原始 TCP。
+// Windows 仍使用原脚本，保持现有注入内容不变。
+func (h *ScriptHandler) getMacSavePageContentScript() string {
+	script := h.getSavePageContentScript()
+	const original = `fetch("/__wx_channels_api/save_page_content", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json"
+				},
+				body: JSON.stringify({
+					url: currentUrl,
+					html: fullHtml,
+					timestamp: new Date().getTime()
+				})`
+	const limited = `var payload = JSON.stringify({
+				url: currentUrl,
+				html: fullHtml,
+				timestamp: new Date().getTime()
+			});
+			var payloadBytes = new Blob([payload]).size;
+			if (payloadBytes > 14 * 1024 * 1024) {
+				console.warn("[PageSave] 页面快照过大，跳过上传:", payloadBytes);
+				return;
+			}
+			fetch("/__wx_channels_api/save_page_content", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json"
+				},
+				body: payload`
+	return strings.Replace(script, original, limited, 1)
 }
 
 // handleVirtualSvgIcons 处理virtual_svg-icons-register JS文件

@@ -164,6 +164,7 @@ public class SphSearch {
         public InvokePattern UiaAction;
         public Rect IconBounds = Rect.Empty;
         public MsaaElement MsaaEl;
+        public AutomationElement CompactInput;
     }
 
     class OmniboxInfo {
@@ -350,6 +351,8 @@ public class SphSearch {
         searchBtn = null;
         var inputs = new List<OmniboxInfo>();
         var buttons = new List<SearchBtnInfo>();
+        var compactButtons = new List<SearchBtnInfo>();
+        int locationBarCount = 0;
         var walker = TreeWalker.RawViewWalker;
         var cache = CreateTopBarCacheRequest();
         bool foundLocationBar = false;
@@ -358,15 +361,18 @@ public class SphSearch {
             Rect containerBounds = SafeCachedRect(container);
             if (SafeCachedClassName(container) != "LocationBarView" ||
                 !IsInTitleBar(containerBounds, winRect)) continue;
+            locationBarCount++;
 
             try {
                 AutomationElement input = null;
                 var locationButtons = new List<SearchBtnInfo>();
                 int inputCount = 0;
+                int buttonCount = 0;
                 for (var child = walker.GetFirstChild(container, cache); child != null;
                     child = walker.GetNextSibling(child, cache)) {
                     string cls = SafeCachedClassName(child);
                     ControlType type = SafeCachedControlType(child);
+                    if (type == ControlType.Button) buttonCount++;
                     if (cls == "OmniboxViewViews" && type == ControlType.Edit) {
                         input = child;
                         inputCount++;
@@ -392,6 +398,17 @@ public class SphSearch {
                     containerBounds.Contains(inputBounds);
                 if (!inputInContainer && !inputState.IsKeyboardFocusable) {
                     buttons.AddRange(locationButtons);
+                    if (findButton && buttonCount == 0) {
+                        var state = container.Current;
+                        if (CompactAddressBar.IsCandidate(containerBounds, inputBounds, winRect,
+                            state.IsEnabled, state.IsOffscreen, state.IsKeyboardFocusable,
+                            inputState.IsEnabled, inputState.IsOffscreen, inputState.IsKeyboardFocusable)) {
+                            compactButtons.Add(new SearchBtnInfo {
+                                Source = "UIA2:LocationBarView/CompactPane", UiaEl = container,
+                                CompactInput = input, IconBounds = containerBounds
+                            });
+                        }
+                    }
                     continue;
                 }
 
@@ -410,9 +427,76 @@ public class SphSearch {
                 searchBtn = buttons[0];
             } else if (buttons.Count > 1) {
                 searchBtn = SearchIcon.FindUnique(new IntPtr(winEl.Current.NativeWindowHandle), buttons);
+            } else if (CompactAddressBar.CanUseFallback(inputs.Count, buttons.Count, compactButtons.Count, locationBarCount)) {
+                searchBtn = compactButtons[0];
             }
         }
         return foundLocationBar;
+    }
+
+    // 新版放大镜直接画在紧凑的 LocationBarView 上，不再提供独立 ImageButton。
+    // 保留旧按钮路径；仅在无旧候选且地址栏唯一时，按实时控件边界展开。
+    static class CompactAddressBar {
+        [DllImport("user32.dll")]
+        static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        [DllImport("user32.dll")]
+        static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+        [DllImport("user32.dll")]
+        static extern bool ScreenToClient(IntPtr hWnd, ref System.Drawing.Point point);
+        [DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+
+        public static bool CanUseFallback(int openInputs, int legacyButtons, int compactButtons, int locationBars) {
+            return openInputs == 0 && legacyButtons == 0 && compactButtons == 1 && locationBars == 1;
+        }
+
+        public static bool IsCandidate(Rect bounds, Rect input, Rect window,
+            bool enabled, bool offscreen, bool focusable,
+            bool inputEnabled, bool inputOffscreen, bool inputFocusable) {
+            return IsInTitleBar(bounds, window) && enabled && !offscreen && focusable &&
+                inputEnabled && !inputOffscreen && !inputFocusable &&
+                bounds.Width >= 16 && bounds.Width <= 128 && bounds.Height >= 16 && bounds.Height <= 128 &&
+                // 刚唤起时收起的编辑框可为 Empty；已有窗口也可能暴露容器外的非空矩形。
+                (input.IsEmpty || (input.Width > 0 && input.Height > 0 && !bounds.Contains(input)));
+        }
+
+        public static bool TryClick(IntPtr hWnd, SearchBtnInfo target) {
+            if (hWnd == IntPtr.Zero || target == null || target.UiaEl == null || target.CompactInput == null ||
+                GetForegroundWindow() != hWnd) return false;
+
+            IntPtr previousContext = IntPtr.Zero;
+            try {
+                previousContext = SetThreadDpiAwarenessContext(new IntPtr(-3));
+                if (previousContext == IntPtr.Zero) return false;
+                var container = target.UiaEl.Current;
+                var input = target.CompactInput.Current;
+                Rect bounds = container.BoundingRectangle;
+                Rect window = AutomationElement.FromHandle(hWnd).Current.BoundingRectangle;
+                if (bounds != target.IconBounds || container.ClassName != "LocationBarView" ||
+                    input.ClassName != "OmniboxViewViews" || input.ControlType != ControlType.Edit ||
+                    !IsCandidate(bounds, input.BoundingRectangle, window,
+                        container.IsEnabled, container.IsOffscreen, container.IsKeyboardFocusable,
+                        input.IsEnabled, input.IsOffscreen, input.IsKeyboardFocusable)) return false;
+
+                var point = new System.Drawing.Point((int)Math.Floor(bounds.Left + bounds.Width / 2),
+                    (int)Math.Floor(bounds.Top + bounds.Height / 2));
+                if (GetAncestor(WindowFromPoint(point), 2) != hWnd || !ScreenToClient(hWnd, ref point)) return false;
+                IntPtr position = new IntPtr(((point.Y & 0xffff) << 16) | (point.X & 0xffff));
+                if (!PostMessage(hWnd, 0x0200, IntPtr.Zero, position)) return false;
+                if (GetForegroundWindow() != hWnd || target.UiaEl.Current.BoundingRectangle != bounds) return false;
+                bool down = PostMessage(hWnd, 0x0201, new IntPtr(1), position);
+                // 无论按下消息是否入队，都尝试释放；不重复点击，避免把地址栏再次收起。
+                bool up = PostMessage(hWnd, 0x0202, IntPtr.Zero, position);
+                return down && up;
+            } catch (Exception ex) {
+                LogWarn("Step2", "新版地址栏入口未能展开: " + ex.Message);
+                return false;
+            } finally {
+                if (previousContext != IntPtr.Zero) SetThreadDpiAwarenessContext(previousContext);
+            }
+        }
     }
 
     // UIA 未提供按钮名称时，只在多个已确认的地址栏候选之间比较放大镜图形。
@@ -1030,6 +1114,15 @@ public class SphSearch {
                         return false;
                     }
                     searchBtn.UiaAction.Invoke();
+                } else if (searchBtn.CompactInput != null) {
+                    // 新入口开始交互后，沿用地址栏失败码，禁止重跑整套流程重复点击或提交。
+                    errCode = CODE_OMNIBOX_NOT_FOUND;
+                    errCodeName = "OMNIBOX_NOT_FOUND";
+                    errStep = 3;
+                    if (!CompactAddressBar.TryClick(hVideoWin, searchBtn)) {
+                        errMsg = "未能展开新版标题栏地址栏，或窗口布局及焦点已变化";
+                        return false;
+                    }
                 } else {
                     searchBtn.MsaaEl.Accessible.accDoDefaultAction(searchBtn.MsaaEl.ChildId);
                 }

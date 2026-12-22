@@ -24,6 +24,8 @@ hub_server/docs/
 wx_channel_darwin_*
 sph_search/mac/sph_search_darwin_*
 *.dll
+!third_party/sunnynet/Resource/nfapi/dll/win32/nfapi.dll
+!third_party/sunnynet/Resource/nfapi/dll/x64/nfapi.dll
 *.so
 *.dylib
 

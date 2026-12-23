@@ -140,6 +140,8 @@ window.__wx_api_client = {
     var self = this;
 
     window.addEventListener('beforeunload', function () {
+      // 原生关页期间等 pagehide 再确认；beforeunload 可被取消，不能提前断连或停掉心跳。
+      if (self.macClosePending) return;
       // 页面即将关闭，清理资源
       if (self.ws && self.connected) {
         self.ws.close(1000, 'Page unloading');
@@ -152,6 +154,14 @@ window.__wx_api_client = {
       if (self.reconnectTimer) {
         clearTimeout(self.reconnectTimer);
       }
+    });
+    window.addEventListener('pageshow', function (event) {
+      if (!event.persisted || (!self.macRetired && !self.macClosePending)) return;
+      if (self.macClosePending) clearTimeout(self.macClosePending.timer);
+      self.macClosePending = null;
+      self.macRetired = false;
+      window.__sph_page_instance = 'page_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+      self.sendClientState();
     });
   },
 
@@ -398,7 +408,7 @@ window.__wx_api_client = {
       work_id: this.currentWorkId(),
       pagePath: window.location.pathname,
       href: window.location.href,
-      apiReady: !!(methods.finderGetCommentDetail || methods.finderUserPage || methods.finderSearch || methods.finderGetInteractionedFeedList),
+      apiReady: !this.macRetired && !this.macClosePending && !!(methods.finderGetCommentDetail || methods.finderUserPage || methods.finderSearch || methods.finderGetInteractionedFeedList),
       methods: methods,
       timestamp: Date.now(),
       userAgent: navigator.userAgent,
@@ -705,45 +715,146 @@ window.__wx_api_client = {
 
   // Mac 专用打开链接方法：通过 WeixinJSBridge.invoke('openUrlWithExtraWebview') 由微信原生带登录态打开目标 URL。
   openMacLink: function (id, body) {
+    var self = this;
+    function canOpen() {
+      if (!document.hidden) return true;
+      // LiteApp 首页可作为后台原生桥，但不能复用隐藏作品或个人页。
+      try {
+        var entry = new URL(window.location.href);
+        return !self.currentWorkId() &&
+          ((entry.hostname === 'channels.weixin.qq.com' && entry.pathname === '/web/pages/home') ||
+           (entry.hostname === 'liteapp.weixin.qq.com' && /^\/a\/finder\/[^/]+\/pages\/lite\/home$/.test(entry.pathname)));
+      } catch (_) { return false; }
+    }
+    if (this.macRetired || this.macClosePending || !canOpen()) {
+      this.sendResponse(id, { success: false, message: '开窗入口不可用或已进入后台' }); return;
+    }
+    if (body && body.page_instance_id && body.page_instance_id !== this.commentPageInstance()) {
+      this.sendResponse(id, { success: false, message: '开窗入口实例已变化' }); return;
+    }
     var targetUrl = (body && typeof body.url === 'string') ? body.url.trim() : '';
     if (!targetUrl) {
       this.sendResponse(id, { success: false, message: '缺少目标链接参数 url' });
       return;
     }
     this.sendResponse(id, { success: true, message: '正在打开链接' });
+    var sourceInstance = this.commentPageInstance();
+    var sourceUrl = window.location.href;
+    var sourceWork = this.currentWorkId();
+    function isCurrent() {
+      return canOpen() && !self.macRetired && !self.macClosePending && self.commentPageInstance() === sourceInstance &&
+        window.location.href === sourceUrl && self.currentWorkId() === sourceWork;
+    }
     setTimeout(function () {
+      if (!isCurrent()) return;
       window.__wx_cached_cards = null;
       window.__wx_current_feed = null;
+      function log(stage, detail) {
+        // try { if (window.__sph_perf_log) window.__sph_perf_log(stage, { request_id: id, detail: detail || '' }); } catch (_) {}
+      }
+      var fellBack = false;
+      function fallback(reason) {
+        if (fellBack || !isCurrent()) return;
+        fellBack = true;
+        if (document.hidden) { log('mac_open_failed', reason); return; }
+        log('mac_open_fallback', reason);
+        window.location.href = targetUrl;
+      }
       try {
         if (window.WeixinJSBridge && typeof window.WeixinJSBridge.invoke === 'function') {
-          window.WeixinJSBridge.invoke('openUrlWithExtraWebview', { url: targetUrl });
+          log('mac_open_requested');
+          window.WeixinJSBridge.invoke('openUrlWithExtraWebview', { url: targetUrl }, function (result) {
+            var status = result && (result.err_msg || result.errMsg) || '';
+            log('mac_open_result', status);
+            if (/fail|cancel|denied|not support/i.test(status)) fallback(status);
+          });
           return;
         }
       } catch (e) {
-        // console.warn('[API客户端] openMacLink openUrlWithExtraWebview 失败:', e);
+        // log('mac_open_exception', String(e));
       }
-      window.location.href = targetUrl;
+      fallback('原生开窗接口不可用');
     }, 100);
   },
 
-  // Mac 专用关闭当前页面方法：先回执再调用原生 closeWindow / window.close，避免 WS 提前断开报错。
+  // 回执只表示接收。真正离页才退休；调用未生效时恢复原页，不能永久停用仍存活的页面。
   closeMacCurrent: function (id) {
-    this.sendResponse(id, { success: true, message: '正在关闭当前页面' });
-    setTimeout(function () {
-      try {
-        if (window.lite && window.lite.jsapi && typeof window.lite.jsapi.invoke === 'function') {
-          window.lite.jsapi.invoke('closeWindow', { animated: false });
-          return;
+    var self = this;
+    if (this.macClosePending || this.macRetired) {
+      this.sendResponse(id, { success: false, message: '当前页面正在关闭或已经退出' });
+      return;
+    }
+    var attempt = { instance: this.commentPageInstance(), href: window.location.href, work: this.currentWorkId(), timer: null };
+    this.macClosePending = attempt;
+    function log(stage, detail) {
+      // try { if (window.__sph_perf_log) window.__sph_perf_log(stage, { request_id: id, detail: detail || '' }); } catch (_) {}
+    }
+    function current() {
+      return self.macClosePending === attempt && self.commentPageInstance() === attempt.instance &&
+        window.location.href === attempt.href && self.currentWorkId() === attempt.work;
+    }
+    function restore(reason) {
+      if (self.macClosePending !== attempt) return;
+      clearTimeout(attempt.timer);
+      window.removeEventListener('pagehide', onPageHide);
+      self.macClosePending = null;
+      self.macRetired = false;
+      log('mac_close_not_confirmed', reason);
+      self.sendClientState();
+    }
+    function onPageHide() {
+      if (self.macClosePending !== attempt) return;
+      clearTimeout(attempt.timer);
+      window.removeEventListener('pagehide', onPageHide);
+      self.macClosePending = null;
+      self.macRetired = true;
+      log('mac_close_page_left');
+      // pagehide 才是实际离页；不把可能被取消的 beforeunload 当作确认。
+      if (self.ws && self.connected) self.ws.close(1000, 'Mac page closed');
+    }
+    window.addEventListener('pagehide', onPageHide);
+    this.sendClientState();
+    this.sendResponse(id, { success: true, accepted: true, message: '正在关闭当前页面，等待退出确认' });
+    attempt.timer = setTimeout(function () {
+      restore('原生关页未确认，恢复当前页面');
+    }, 1500);
+    var paths = [
+      function (reply) {
+        if (!window.lite || !window.lite.jsapi || typeof window.lite.jsapi.invoke !== 'function') return false;
+        return window.lite.jsapi.invoke('closeWindow', { animated: false }, reply);
+      },
+      function (reply) {
+        if (!window.WeixinJSBridge || typeof window.WeixinJSBridge.invoke !== 'function') return false;
+        return window.WeixinJSBridge.invoke('closeWindow', {}, reply);
+      },
+      function () { window.close(); }
+    ];
+    function invoke(index) {
+      if (!current()) { restore('关页期间页面身份已变化'); return; }
+      if (index >= paths.length) { restore('所有正常关页接口均不可用'); return; }
+      var advanced = false;
+      function next(reason) {
+        if (advanced || !current()) return;
+        advanced = true;
+        log('mac_close_path_failed', reason);
+        invoke(index + 1);
+      }
+      function reply(result) {
+        if (!current()) return;
+        var status = result && (result.err_msg || result.errMsg) || '';
+        var code = result && (result.errCode !== undefined ? result.errCode : result.err_code);
+        if (/fail|cancel|denied|not support/i.test(status) || (code !== undefined && code !== 0 && code !== '0')) {
+          next(status || String(code));
         }
-      } catch (e) {}
+      }
       try {
-        if (window.WeixinJSBridge && typeof window.WeixinJSBridge.invoke === 'function') {
-          window.WeixinJSBridge.invoke('closeWindow', {});
-          return;
-        }
-      } catch (e) {}
-      try { window.close(); } catch (e) {}
-    }, 50);
+        var result = paths[index](reply);
+        if (result === false) next('原生接口不可用');
+        else if (result && typeof result.then === 'function') result.then(reply, function (error) { next(String(error)); });
+      } catch (error) { next(String(error)); }
+      // 没有回调或回调成功时不连关下一个视图，等待 pagehide；超时恢复，不猜测关闭成功。
+    }
+    setTimeout(function () { invoke(0); }, 50);
   },
 
   // Snapshot state is captured by task, never inferred from mutable global IDs or log text.
@@ -943,6 +1054,10 @@ window.__wx_api_client = {
     }
 
     try {
+      // 关闭中的 Mac 页面即使重新连接，也不能再次参与任务或开窗。
+      if ((this.macRetired || this.macClosePending) && (!body || body.action !== 'close_mac_current')) {
+        resp({ success: false, message: '旧作品页正在关闭或已退出，请稍后重试' }); return;
+      }
       if (key === 'key:channels:dom_action' && body.collection_id) {
         if (body.page_instance_id && body.page_instance_id !== this.commentPageInstance()) {
           resp({ success:false, message:'页面实例已变化' }); return;
@@ -984,6 +1099,8 @@ window.__wx_api_client = {
         return;
       }
       if (key === 'key:channels:dom_action' && body.action === 'close_mac_current') {
+        var closeIdentityFailure = this.domIdentityFailure(body);
+        if (closeIdentityFailure) { resp(closeIdentityFailure); return; }
         this.closeMacCurrent(id);
         return;
       }

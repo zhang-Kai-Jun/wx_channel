@@ -809,7 +809,7 @@ func (h *APIHandler) setCORSHeadersFromConn(Conn *SunnyNet.HttpConn, headers htt
 }
 
 // HandleResetSession 会话重置接口（POST /__wx_channels_api/reset_session）
-// 在切换用户前调用，关闭所有 WebSocket 连接并清理 Hub 状态
+// 在切换用户前调用，关闭任务页面连接并清理 Hub 状态；Mac 空闲首页桥保留
 // 确保下一个用户的操作不会受到前一个用户残留连接的影响
 func (h *APIHandler) HandleResetSession(Conn *SunnyNet.HttpConn) {
 	path := Conn.Request.URL.Path

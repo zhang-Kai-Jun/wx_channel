@@ -26,6 +26,7 @@ type Client struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	closed         bool
+	macPageClosed  bool // 原生关页期间收到了 pagehide 的关闭原因，非普通断网
 	lastPing       time.Time
 	lastSeen       time.Time
 	pagePath       string
@@ -132,6 +133,7 @@ func (c *Client) ReadPump() {
 		cancel()
 
 		if err != nil {
+			c.recordMacPageClose(err)
 			if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "context deadline exceeded") {
 				utils.LogWarn("WebSocket 连接空闲超时，关闭连接: %s", c.RemoteAddr)
 			} else if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "context canceled") {
@@ -211,6 +213,16 @@ func (c *Client) ReadPump() {
 			// 处理任务消息并广播给其他客户端
 			c.hub.HandleTaskMessage(taskMsg)
 		}
+	}
+}
+
+// 与页面 pagehide 中发送的原因对应，普通断连/隐藏/清空 Hub 不能冒充关页成功。
+func (c *Client) recordMacPageClose(err error) {
+	var closed websocket.CloseError
+	if errors.As(err, &closed) && closed.Code == websocket.StatusNormalClosure && closed.Reason == "Mac page closed" {
+		c.mu.Lock()
+		c.macPageClosed = true
+		c.mu.Unlock()
 	}
 }
 

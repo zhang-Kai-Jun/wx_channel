@@ -23,7 +23,7 @@ func checkNavigationDispatch(t *testing.T, h *Hub, expected *Client, action stri
 	}
 }
 
-func navigationReply(t *testing.T, h *Hub, expected *Client, action, reply string, call func() error) error {
+func navigationReply(t *testing.T, h *Hub, expected *Client, action, reply string, call func() error, afterReply ...func()) error {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- call() }()
@@ -42,6 +42,9 @@ func navigationReply(t *testing.T, h *Hub, expected *Client, action, reply strin
 			t.Fatalf("wrong action: %+v", req.Body)
 		}
 		h.SubmitResponse(APICallResponse{ID: req.ID, Data: json.RawMessage(reply)})
+		for _, after := range afterReply {
+			after()
+		}
 	case err := <-done:
 		t.Fatalf("call ended without dispatch: %v", err)
 	case <-time.After(2 * time.Second):
@@ -67,7 +70,13 @@ func TestManualNavigationAndTaskNavigationUseSeparateSelectors(t *testing.T) {
 			return err
 		})
 	}
-	checkNavigationDispatch(t, h, latest, "open_mac_link", func() error {
+	if _, err := h.CallMacOpenLink("https://channels.weixin.qq.com/web/pages/profile", time.Second); err == nil {
+		t.Fatal("old profile pages must not act as a Mac launch entry")
+	}
+	home := navigationClient(h, "/a/finder/app/pages/lite/home", 3, 0)
+	home.visible = true
+	h.clients[home] = true
+	checkNavigationDispatch(t, h, home, "open_mac_link", func() error {
 		_, err := h.CallMacOpenLink("https://channels.weixin.qq.com/web/pages/profile", time.Second)
 		return err
 	})
@@ -80,13 +89,21 @@ func TestMacClosePrefersFeedAndLeavesHomeOpen(t *testing.T) {
 	home := navigationClient(h, "/a/finder/app/pages/lite/home", 3, 0)
 	h.clients[feed], h.clients[profile], h.clients[home] = true, true, true
 	closeCurrent := func() error {
-		_, err := h.CallMacCloseCurrent(time.Second)
+		_, err := h.CallMacCloseCurrent(5 * time.Second)
 		return err
 	}
-	checkNavigationDispatch(t, h, feed, "close_mac_current", closeCurrent)
-	delete(h.clients, feed)
-	checkNavigationDispatch(t, h, profile, "close_mac_current", closeCurrent)
-	delete(h.clients, profile)
+	for _, target := range []*Client{feed, profile} {
+		if err := navigationReply(t, h, target, "close_mac_current", `{"success":true}`, closeCurrent, func() {
+			target.mu.Lock()
+			target.macPageClosed = true
+			target.mu.Unlock()
+			h.mu.Lock()
+			delete(h.clients, target)
+			h.mu.Unlock()
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := closeCurrent(); err == nil {
 		t.Fatal("expected the home page to remain open")
 	}

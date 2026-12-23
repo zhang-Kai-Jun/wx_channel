@@ -197,24 +197,70 @@ struct HealthStatus: Decodable {
     struct Page: Decodable {
         let pagePath: String
         let apiReady: Bool
+        let visible: Bool?
+        let workID: String?
+        let lastSeenAt: String?
         let instance: String
         let href: String
 
         enum CodingKeys: String, CodingKey {
             case pagePath = "page_path"
+            case visible
+            case workID = "work_id"
+            case lastSeenAt = "last_seen_at"
             case apiReady = "api_ready"
             case instance = "page_instance_id"
             case href
         }
+        var fresh: Bool {
+            guard apiReady, !instance.isEmpty, let seen = lastSeenAt,
+                  let date = ISO8601DateFormatter().date(from: seen) else { return false }
+            let age = Date().timeIntervalSince(date)
+            return age >= -2 && age <= 40
+        }
+        var usable: Bool { fresh && visible == true }
     }
 
-    var ready: Bool { clientCount > 0 && apiReady }
-
-    func readyTarget(_ target: URLComponents, excluding earlier: Set<String>) -> Page? {
-        clientStatuses.first { page in
-            page.apiReady && !page.instance.isEmpty && !earlier.contains(page.instance) &&
-                matchesTarget(target, href: page.href)
+    var hasMacEntry: Bool {
+        clientStatuses.contains { page in
+            guard page.fresh, let url = URLComponents(string: page.href), url.scheme == "https",
+                  (page.workID ?? "").isEmpty else { return false }
+            // 首页的原生开窗桥可能常驻后台；目标作品就绪仍必须通过 usable 的可见性检查。
+            return channelRoute(url) == "home" || (page.visible == true && isMacBlankEntry(url))
         }
+    }
+
+    // 首页是常驻原生桥；作者、搜索和作品页可能占用它的窗口栈，必须先正常退出。
+    var hasTaskPages: Bool {
+        clientStatuses.contains { page in
+            guard let url = URLComponents(string: page.href), url.scheme == "https",
+                  (page.workID ?? "").isEmpty,
+                  channelRoute(url) == "home" || isMacBlankEntry(url) else { return true }
+            return false
+        }
+    }
+
+    func readyTarget(_ target: URLComponents) -> Page? {
+        clientStatuses.first { page in
+            guard page.usable, matchesTarget(target, href: page.href),
+                  let actual = URLComponents(string: page.href) else { return false }
+            if isMacBlankEntry(target) { return isMacBlankEntry(actual) && (page.workID ?? "").isEmpty }
+            if channelRoute(target) == "feed" { return !(page.workID ?? "").isEmpty }
+            return true
+        }
+    }
+}
+
+func isMacBlankEntry(_ url: URLComponents) -> Bool {
+    guard url.scheme == "https", url.host == "channels.weixin.qq.com", url.port == nil,
+          url.path == "/web/pages/feed" else { return false }
+    let items = url.queryItems ?? []
+    return items.allSatisfy {
+        // 微信原生打开空白入口时会附加鉴权参数；它们不表示作品身份。
+        if ["exportkey", "pass_ticket"].contains($0.name) {
+            return items.contains { $0.name == "skipLiteApp" && $0.value == "1" }
+        }
+        return ["skipLiteApp", "fromSubPage", "wx_header"].contains($0.name)
     }
 }
 
@@ -334,9 +380,29 @@ if checkLoginOnly {
 
 let session = directSession()
 
-// === 步骤 1: 若尚未连上视频号 WS，则唤起微信并通过「窗口 -> 朋友圈 -> 点击视频号」打开 ===
-var health = queryHealth(session: session, deadline: ProcessInfo.processInfo.systemUptime + 2)
-if health?.ready != true {
+// === 步骤 1: 共用 30 秒期限；允许新鲜的后台首页桥接打开前台目标页 ===
+let launchDeadline = ProcessInfo.processInfo.systemUptime + 30
+var health = queryHealth(session: session, deadline: min(launchDeadline, ProcessInfo.processInfo.systemUptime + 2))
+if let requested = URLComponents(string: targetURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+   let current = health, let page = current.readyTarget(requested) {
+    emitReady(clientCount: current.clientCount, pagePath: page.pagePath)
+}
+// 隐藏首页的原生开窗回调可能返回 ok，却被仍在前台的作者/作品窗口栈阻挡。
+// 使用已有的正常关页接口并等待 pagehide 确认；不杀微信子进程，也不把回执当成目标就绪。
+struct CloseResponse: Decodable { let success: Bool }
+while let current = health, current.hasTaskPages {
+    guard ProcessInfo.processInfo.systemUptime < launchDeadline,
+          let closed: CloseResponse = httpJSON(
+            session: session, url: "http://127.0.0.1:2025/__wx_channels_api/action",
+            deadline: min(launchDeadline, ProcessInfo.processInfo.systemUptime + 6),
+            method: "POST", body: ["action": "close_mac_current", "target": "page"]
+          ), closed.success,
+          let latest = queryHealth(session: session, deadline: launchDeadline) else {
+        fail(2, 3002, "OLD_PAGES_NOT_CLOSED", "旧视频号页面未确认关闭", "未执行新的开窗，请先关闭残留视频号窗口后重试")
+    }
+    health = latest
+}
+if health?.hasMacEntry != true {
     activateWeChat()
     usleep(500_000)
 
@@ -352,12 +418,12 @@ if health?.ready != true {
     // 微信 4.x Mac 版左侧「发现」列表中「视频号」位于第 2 项
     clickAt(CGPoint(x: winRect.origin.x + 150, y: winRect.origin.y + 125))
 
-    let deadline = ProcessInfo.processInfo.systemUptime + 40
-    let retryTime = deadline - 25
+    let deadline = min(launchDeadline, ProcessInfo.processInfo.systemUptime + 8)
+    let retryTime = deadline - 4
     var retried = false
     while ProcessInfo.processInfo.systemUptime < deadline {
         health = queryHealth(session: session, deadline: deadline)
-        if health?.ready == true {
+        if health?.hasMacEntry == true {
             break
         }
         if !retried, ProcessInfo.processInfo.systemUptime >= retryTime,
@@ -371,7 +437,7 @@ if health?.ready != true {
     }
 }
 
-guard let readyHealth = health, readyHealth.ready else {
+guard let readyHealth = health, readyHealth.hasMacEntry else {
     fail(2, 3001, "WS_NOT_READY", "等待视频号页面连接超时", "video_channel 服务未收到已就绪的视频号页面连接")
 }
 
@@ -383,8 +449,11 @@ if !trimmed.isEmpty {
         fail(3, 4001, "OPEN_MAC_LINK_FAILED", "目标链接无效", trimmed)
     }
     struct OpenResponse: Decodable { let success: Bool }
-    let deadline = ProcessInfo.processInfo.systemUptime + 20
-    let earlier = Set(readyHealth.clientStatuses.filter { matchesTarget(target, href: $0.href) }.map(\.instance))
+    let deadline = min(launchDeadline, ProcessInfo.processInfo.systemUptime + 20)
+    // 有效目标页允许复用同一实例，不能把“必须新建实例”当成导航完成条件。
+    if let page = readyHealth.readyTarget(target) {
+        emitReady(clientCount: readyHealth.clientCount, pagePath: page.pagePath)
+    }
     let reply: OpenResponse? = httpJSON(
         session: session,
         url: "http://127.0.0.1:2025/__wx_channels_api/action",
@@ -398,7 +467,7 @@ if !trimmed.isEmpty {
 
     while ProcessInfo.processInfo.systemUptime < deadline {
         if let latest = queryHealth(session: session, deadline: deadline),
-           let page = latest.readyTarget(target, excluding: earlier) {
+           let page = latest.readyTarget(target) {
             emitReady(clientCount: latest.clientCount, pagePath: page.pagePath)
         }
         pauseBeforePolling(deadline: deadline)

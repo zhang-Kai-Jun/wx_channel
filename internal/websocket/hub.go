@@ -3,6 +3,8 @@ package websocket
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -671,13 +673,40 @@ func (h *Hub) ClearPendingRequests() {
 	utils.LogInfo("[Hub] ClearPendingRequests: 完成，已清理 %d 个请求", count)
 }
 
-// ResetSession 完整重置 Hub 状态（用于切换用户前）
-// 等效于 CloseAllClients + ClearPendingRequests，但不阻塞等待
+// Mac 首页属于常驻原生开窗桥，不承载任务。切换用户不能断开仍就绪的空闲首页。
+func keepMacHomeBridge(client *Client) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	client.mu.Lock()
+	closed := client.closed
+	client.mu.Unlock()
+	if closed {
+		return false
+	}
+	page := client.Status()
+	if !page.APIReady || page.ActiveRequests != 0 || page.WorkID != "" {
+		return false
+	}
+	entry, err := url.Parse(page.Href)
+	if err != nil || entry.Scheme != "https" || entry.User != nil || page.PagePath != entry.Path {
+		return false
+	}
+	parts := strings.Split(entry.Path, "/")
+	return (entry.Host == "channels.weixin.qq.com" && entry.Path == "/web/pages/home") ||
+		(entry.Host == "liteapp.weixin.qq.com" && len(parts) == 7 && parts[1] == "a" &&
+			parts[2] == "finder" && parts[3] != "" && parts[4] == "pages" && parts[5] == "lite" && parts[6] == "home")
+}
+
+// ResetSession 重置旧任务状态；Mac 保留空闲首页桥，其余连接和 Windows 仍全部关闭。
 func (h *Hub) ResetSession() {
-	// 1. 关闭所有 WebSocket（异步，Client.Close() 触发 unregister）
+	// 1. 关闭任务页面连接（异步，Client.Close() 触发 unregister）
 	h.mu.Lock()
 	clients := make([]*Client, 0, len(h.clients))
 	for client := range h.clients {
+		if keepMacHomeBridge(client) {
+			continue
+		}
 		clients = append(clients, client)
 	}
 	h.mu.Unlock()

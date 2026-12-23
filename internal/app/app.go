@@ -266,7 +266,7 @@ func (app *App) Run() (runErr error) {
 		app.Cfg.ProxyMode = "system"
 		serviceName, warnMsg := proxy.ProxyTargetDescriptionInMacOS("")
 		if warnMsg != "" {
-			utils.Warn("%s", warnMsg)
+			// utils.Warn("%s", warnMsg)
 		}
 		macProxySettings := proxy.ProxySettings{
 			Device:   serviceName,
@@ -282,7 +282,7 @@ func (app *App) Run() (runErr error) {
 				runErr = errors.Join(runErr, fmt.Errorf("还原 macOS 系统代理失败: %w", err))
 			}
 		}()
-		utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
+		// utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
 	}
 
 	// 2. 立即渲染界面面板 (不再受网络连接阻塞)

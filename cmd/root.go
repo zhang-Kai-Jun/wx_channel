@@ -5,7 +5,7 @@ import (
 
 	"wx_channel/internal/app"
 	"wx_channel/internal/config"
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -33,7 +33,7 @@ var rootCmd = &cobra.Command{
 		cmd.SilenceUsage = true
 		err := application.Run()
 		if err != nil {
-			utils.LogFileError(err)
+			// utils.LogFileError(err)
 		}
 		return err
 	},

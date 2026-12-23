@@ -56,7 +56,7 @@ func (h *ScriptHandler) RewriteJSBody(host, path string, body []byte) ([]byte, b
 			return body, false
 		}
 		injected := string(body) + "\n;" + string(h.liteAppRuntimeJS)
-		utils.Info("[LiteApp] 已向 %s 注入 liteapp_runtime.js", path)
+		// utils.Info("[LiteApp] 已向 %s 注入 liteapp_runtime.js", path)
 		return []byte(injected), true
 	}
 	if !h.isJavaScriptResource(host, path) {
@@ -288,13 +288,13 @@ func (h *ScriptHandler) handleHTMLResponse(Conn *SunnyNet.HttpConn, host, path s
 		if h.targetOS() == "darwin" && strings.HasPrefix(cleanPath, "/web/pages/") {
 			updated, importMap, err := versionWebAPIBundle(html)
 			if err != nil {
-				utils.Warn("[Web API] 无法生成模块加载地址，页面=%s: %v", cleanPath, err)
+				// utils.Warn("[Web API] 无法生成模块加载地址，页面=%s: %v", cleanPath, err)
 			} else if importMap != "" {
 				html = updated
 				injectedScripts = importMap + "\n" + injectedScripts
-				utils.Info("[Web API] 已为当前页面更新业务模块加载地址，页面=%s", cleanPath)
+				// utils.Info("[Web API] 已为当前页面更新业务模块加载地址，页面=%s", cleanPath)
 			} else if cleanPath == "/web/pages/feed" {
-				utils.Warn("[Web API] 首页 HTML 未声明已知业务模块，页面=%s", cleanPath)
+				// utils.Warn("[Web API] 首页 HTML 未声明已知业务模块，页面=%s", cleanPath)
 			}
 		}
 
@@ -384,11 +384,11 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 
 	// API 客户端脚本 - 必须在其他脚本之前加载
 	apiClientScript := fmt.Sprintf(`<script>%s</script>`, string(h.apiClientJS))
-	if h.targetOS() == "darwin" {
-		apiClientScript = strings.Replace(apiClientScript, "var el = validCards[cardIndex];", "var el = validCards[cardIndex]; perfLog('navigation_card_selected', { index: cardIndex, cards: validCards.length, connected: el.isConnected });", 1)
-		apiClientScript = strings.Replace(apiClientScript, "el.click();", "try { perfLog('navigation_click', { index: cardIndex, connected: el.isConnected }); el.click(); perfLog('navigation_click_returned', { index: cardIndex }); } catch (clickError) { perfLog('navigation_click_failed', { index: cardIndex, error_name: clickError.name }); throw clickError; }", 1)
-		apiClientScript = strings.Replace(apiClientScript, "console.error('[API客户端] 未找到索引 ' + cardIndex", "perfLog('navigation_card_missing', { index: cardIndex, cards: validCards.length }); console.error('[API客户端] 未找到索引 ' + cardIndex", 1)
-	}
+	// if h.targetOS() == "darwin" {
+	// 	apiClientScript = strings.Replace(apiClientScript, "var el = validCards[cardIndex];", "var el = validCards[cardIndex]; perfLog('navigation_card_selected', { index: cardIndex, cards: validCards.length, connected: el.isConnected });", 1)
+	// 	apiClientScript = strings.Replace(apiClientScript, "el.click();", "try { perfLog('navigation_click', { index: cardIndex, connected: el.isConnected }); el.click(); perfLog('navigation_click_returned', { index: cardIndex }); } catch (clickError) { perfLog('navigation_click_failed', { index: cardIndex, error_name: clickError.name }); throw clickError; }", 1)
+	// 	apiClientScript = strings.Replace(apiClientScript, "console.error('[API客户端] 未找到索引 ' + cardIndex", "perfLog('navigation_card_missing', { index: cardIndex, cards: validCards.length }); console.error('[API客户端] 未找到索引 ' + cardIndex", 1)
+	// }
 
 	// 页面保活脚本 - 防止页面休眠
 	keepAliveScript := fmt.Sprintf(`<script>%s</script>`, string(h.keepAliveJS))
@@ -613,7 +613,7 @@ func (h *ScriptHandler) getMacSavePageContentScript() string {
 			});
 			var payloadBytes = new Blob([payload]).size;
 			if (payloadBytes > 14 * 1024 * 1024) {
-				console.warn("[PageSave] 页面快照过大，跳过上传:", payloadBytes);
+				// console.warn("[PageSave] 页面快照过大，跳过上传:", payloadBytes);
 				return;
 			}
 			fetch("/__wx_channels_api/save_page_content", {

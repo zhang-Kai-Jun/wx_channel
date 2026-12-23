@@ -12,8 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 )
 
 type macUpstreamRelay struct {
@@ -34,7 +33,7 @@ type cachedHealthyIP struct {
 func startMacUpstreamRelay() (string, func()) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		utils.Warn("[UpstreamRelay] 启动本地上游转发器失败: %v", err)
+		// utils.Warn("[UpstreamRelay] 启动本地上游转发器失败: %v", err)
 		return "", func() {}
 	}
 	relay := &macUpstreamRelay{
@@ -43,7 +42,7 @@ func startMacUpstreamRelay() (string, func()) {
 		healthyAddr: make(map[string]cachedHealthyIP),
 	}
 	go relay.serve()
-	utils.Info("[UpstreamRelay] macOS 多 IP 竞速上游转发器已启动: %s", relay.proxyURL)
+	// utils.Info("[UpstreamRelay] macOS 多 IP 竞速上游转发器已启动: %s", relay.proxyURL)
 	return relay.proxyURL, func() {
 		_ = ln.Close()
 	}

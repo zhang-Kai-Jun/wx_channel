@@ -8,7 +8,7 @@ import (
 	"sync"
 
 	"wx_channel/internal/domainpolicy"
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 
 	"github.com/qtgolang/SunnyNet/SunnyNet"
 )
@@ -93,7 +93,7 @@ func (h *LiteAppHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 			h.mu.Lock()
 			h.lastStatus = string(encoded)
 			h.mu.Unlock()
-			utils.Info("[LiteApp] 状态上报: %s", string(encoded))
+			// utils.Info("[LiteApp] 状态上报: %s", string(encoded))
 		}
 		if Conn.Request.Method == http.MethodGet || Conn.Request.Method == http.MethodPost {
 			h.mu.Lock()

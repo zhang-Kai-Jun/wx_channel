@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"wx_channel/internal/domainpolicy"
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 
 	"github.com/qtgolang/SunnyNet/SunnyNet"
 )
@@ -71,7 +71,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	path := Conn.Request.URL.Path
 	isLiteAppSDK := domainpolicy.IsLiteAppSDKResource(host, path)
 	if isLiteAppSDK {
-		utils.Info("[LiteAppTrace] sdk_request method=%s path=%s pid=%d range=%q cache_control=%q", Conn.Request.Method, path, Conn.PID, Conn.Request.Header.Get("Range"), Conn.Request.Header.Get("Cache-Control"))
+		// utils.Info("[LiteAppTrace] sdk_request method=%s path=%s pid=%d range=%q cache_control=%q", Conn.Request.Method, path, Conn.PID, Conn.Request.Header.Get("Range"), Conn.Request.Header.Get("Cache-Control"))
 	}
 	if Conn.Request.Method != http.MethodGet || Conn.Request.Header.Get("Range") != "" {
 		return false
@@ -88,7 +88,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		if query.Has(webAPICacheKey) {
 			query.Del(webAPICacheKey)
 			upstream.RawQuery = query.Encode()
-			utils.Info("[Web API] 收到本次页面的业务模块请求，资源=%s", path)
+			// utils.Info("[Web API] 收到本次页面的业务模块请求，资源=%s", path)
 		}
 	}
 	cacheKey := upstream.RequestURI()
@@ -102,7 +102,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		cached, ok := h.cachedResponse(cacheKey, Conn.Request.Header, now)
 		if ok {
 			if isLiteAppSDK {
-				utils.Info("[LiteAppTrace] sdk_memory_cache path=%s bytes=%d", path, len(cached.body))
+				// utils.Info("[LiteAppTrace] sdk_memory_cache path=%s bytes=%d", path, len(cached.body))
 			}
 			Conn.StopRequest(http.StatusOK, cached.body, cached.responseHeaders(now))
 			return true
@@ -113,9 +113,9 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	statusCode, respHeaders, body, err := h.fetchWithRetry(Conn.Request.Context(), targetURL, Conn.Request.Header, needsRewrite)
 	if err != nil {
 		if isLiteAppSDK {
-			utils.Warn("[LiteAppTrace] sdk_upstream_error path=%s error=%v", path, err)
+			// utils.Warn("[LiteAppTrace] sdk_upstream_error path=%s error=%v", path, err)
 		}
-		utils.Warn("[CDN代理] 拉取失败 %s: %v", targetURL, err)
+		// utils.Warn("[CDN代理] 拉取失败 %s: %v", targetURL, err)
 		return false
 	}
 
@@ -124,7 +124,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	if needsRewrite && statusCode == http.StatusOK {
 		rewritten, rewrote := h.scriptHandler.RewriteJSBody(host, path, body)
 		if isLiteAppSDK {
-			utils.Info("[LiteAppTrace] sdk_rewrite path=%s rewritten=%t original_bytes=%d result_bytes=%d", path, rewrote, len(body), len(rewritten))
+			// utils.Info("[LiteAppTrace] sdk_rewrite path=%s rewritten=%t original_bytes=%d result_bytes=%d", path, rewrote, len(body), len(rewritten))
 		}
 		if rewrote {
 			body = rewritten
@@ -136,11 +136,11 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 			outHeaders.Set("Cache-Control", "no-store")
 		}
 		if strictWebAPICache && !canCacheBody {
-			utils.Warn("[Web API] 模块未能注册 APILoaded，资源=%s；本次响应不缓存", path)
+			// utils.Warn("[Web API] 模块未能注册 APILoaded，资源=%s；本次响应不缓存", path)
 		}
 	}
 	if isLiteAppSDK && statusCode != http.StatusOK {
-		utils.Warn("[LiteAppTrace] sdk_upstream_status path=%s status=%d", path, statusCode)
+		// utils.Warn("[LiteAppTrace] sdk_upstream_status path=%s status=%d", path, statusCode)
 	}
 	if statusCode == http.StatusOK && staticResource && outHeaders.Get("Content-Type") == "" {
 		outHeaders.Set("Content-Type", inferCDNContentType(path))

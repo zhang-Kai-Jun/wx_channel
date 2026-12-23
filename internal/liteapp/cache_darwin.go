@@ -15,8 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 )
 
 type wechatProcess struct {
@@ -98,24 +97,24 @@ func cacheUser() (*user.User, error) {
 func StartCacheCleanup(ctx context.Context) {
 	owner, err := cacheUser()
 	if err != nil {
-		utils.Warn("无法定位微信视频号脚本缓存目录：%v", err)
+		// utils.Warn("无法定位微信视频号脚本缓存目录：%v", err)
 		return
 	}
 	profilesRoot := filepath.Join(owner.HomeDir, "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "app_data", "radium", "web", "profiles")
 
 	res, err := prepareBrowserCache(ctx, profilesRoot)
-	for _, backupDir := range res.backupDirs {
-		utils.Info("✓ 已移走微信视频号脚本缓存，备份：%s", backupDir)
-	}
+	// for _, backupDir := range res.backupDirs {
+	// 	utils.Info("✓ 已移走微信视频号脚本缓存，备份：%s", backupDir)
+	// }
 	if err != nil && ctx.Err() == nil {
-		utils.Warn("微信视频号脚本缓存处理未完成：%v", err)
+		// utils.Warn("微信视频号脚本缓存处理未完成：%v", err)
 	}
 	if err != nil || len(res.backupDirs) == 0 || ctx.Err() != nil {
 		return
 	}
 	pid, err := wechatAppExPID(ctx, owner.Uid)
 	if err != nil {
-		utils.Warn("%v", err)
+		// utils.Warn("%v", err)
 		return
 	}
 	if pid == 0 || ctx.Err() != nil {
@@ -127,8 +126,8 @@ func StartCacheCleanup(ctx context.Context) {
 		err = process.Signal(syscall.SIGTERM)
 	}
 	if err != nil {
-		utils.Warn("重置微信内置浏览器失败：%v", err)
+		// utils.Warn("重置微信内置浏览器失败：%v", err)
 		return
 	}
-	utils.Info("✓ 已请求重启微信内置浏览器 (WeChatAppEx) 以刷新注入")
+	// utils.Info("✓ 已请求重启微信内置浏览器 (WeChatAppEx) 以刷新注入")
 }

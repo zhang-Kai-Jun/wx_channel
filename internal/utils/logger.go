@@ -345,5 +345,5 @@ func LogFileInfo(format string, args ...interface{}) {
 
 // LogFileError 记录已通过 CLI 输出到标准错误的服务错误。
 func LogFileError(err error) {
-	GetLogger().fileLogger.Error().Err(err).Msg("服务退出")
+	// GetLogger().fileLogger.Error().Err(err).Msg("服务退出")
 }

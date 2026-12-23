@@ -7,7 +7,7 @@ import (
 	"github.com/qtgolang/SunnyNet/public"
 
 	"wx_channel/internal/domainpolicy"
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 )
 
 func liteAppTCPCallback() func(*SunnyNet.TcpConn) {
@@ -17,10 +17,10 @@ func liteAppTCPCallback() func(*SunnyNet.TcpConn) {
 		}
 		switch conn.Type {
 		case public.SunnyNetMsgTypeTCPAboutToConnect:
-			utils.Warn("[LiteAppTrace] sdk_tcp_fallback remote=%s client=%s pid=%d connection=%d", conn.RemoteAddr, conn.LocalAddr, conn.Pid, conn.Theology)
+			// utils.Warn("[LiteAppTrace] sdk_tcp_fallback remote=%s client=%s pid=%d connection=%d", conn.RemoteAddr, conn.LocalAddr, conn.Pid, conn.Theology)
 		case public.SunnyNetMsgTypeTCPClientSend:
-			body := conn.GetBody()
-			utils.Info("[LiteAppTrace] sdk_tcp_send remote=%s connection=%d bytes=%d prefix_hex=%x", conn.RemoteAddr, conn.Theology, len(body), body[:min(len(body), 24)])
+			// body := conn.GetBody()
+			// utils.Info("[LiteAppTrace] sdk_tcp_send remote=%s connection=%d bytes=%d prefix_hex=%x", conn.RemoteAddr, conn.Theology, len(body), body[:min(len(body), 24)])
 		}
 	}
 }

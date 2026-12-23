@@ -720,7 +720,7 @@ window.__wx_api_client = {
           return;
         }
       } catch (e) {
-        console.warn('[API客户端] openMacLink openUrlWithExtraWebview 失败:', e);
+        // console.warn('[API客户端] openMacLink openUrlWithExtraWebview 失败:', e);
       }
       window.location.href = targetUrl;
     }, 100);

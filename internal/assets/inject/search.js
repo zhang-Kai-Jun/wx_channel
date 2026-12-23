@@ -373,7 +373,7 @@ window.__wx_channels_search_collector = {
     var self = this;
     if (this._toolbarMonitorTimer) return;
     this._toolbarMonitorTimer = setInterval(function () {
-      if (!window.location.pathname.includes('/pages/s')) return;
+      if (!window.location.pathname.includes('/pages/s') && !window.location.pathname.includes('/pages/lite/s')) return;
       var existing = document.getElementById('wx-search-results-icon');
       if (!existing) {
         console.log('[搜索] 检测到搜索工具栏按钮丢失，自动重新注入...');
@@ -1584,7 +1584,7 @@ if (!window.__wx_search_event_registered) {
   // 监听搜索结果加载
   WXE.onSearchResultLoaded(function (data) {
     // 检查是否是搜索页面
-    var isSearchPage = window.location.pathname.includes('/pages/s');
+    var isSearchPage = window.location.pathname.includes('/pages/s') || window.location.pathname.includes('/pages/lite/s');
     if (!isSearchPage) {
       return;
     }
@@ -1616,7 +1616,7 @@ if (!window.__wx_search_event_registered) {
 function is_search_page() {
   var path = window.location.pathname || '';
   // 微信搜一搜页面路径特征
-  return path.includes('/pages/s');
+  return path.includes('/pages/s') || path.includes('/pages/lite/s');
 }
 
 if (is_search_page()) {

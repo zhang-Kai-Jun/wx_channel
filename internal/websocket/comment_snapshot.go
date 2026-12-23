@@ -8,6 +8,8 @@ import (
 	json "github.com/json-iterator/go"
 )
 
+const SnapshotStartRejected = "start_rejected"
+
 // Register before dispatch: duplicate POSTs must never create another page loop.
 func (h *Hub) StartCommentSnapshot(req DOMActionBody) error {
 	if req.TaskID == "" || req.CollectionID == "" {
@@ -19,13 +21,23 @@ func (h *Hub) StartCommentSnapshot(req DOMActionBody) error {
 	}
 	h.commentSnapshotStatusMu.Lock()
 	if previous := h.commentSnapshotStatus[req.TaskID]; previous != nil {
-		h.commentSnapshotStatusMu.Unlock()
+		defer h.commentSnapshotStatusMu.Unlock()
 		if previous.CollectionID != req.CollectionID || previous.PageInstanceID != page.PageInstanceID {
 			return fmt.Errorf("snapshot owner mismatch")
 		}
+		if previous.StopReason == SnapshotStartRejected {
+			return fmt.Errorf("快照启动被拒绝：%s", previous.Message)
+		}
+		if previous.startPending {
+			return fmt.Errorf("快照启动未确认")
+		}
 		return nil
 	}
-	h.commentSnapshotStatus[req.TaskID] = &CommentSnapshotStatus{CollectionID: req.CollectionID, PageInstanceID: page.PageInstanceID, URL: page.Href, Message: "采集中", UpdatedAt: time.Now().Unix()}
+	pending := &CommentSnapshotStatus{
+		CollectionID: req.CollectionID, PageInstanceID: page.PageInstanceID, URL: page.Href,
+		Message: "等待启动确认", UpdatedAt: time.Now().Unix(), startPending: true,
+	}
+	h.commentSnapshotStatus[req.TaskID] = pending
 	h.commentSnapshotStatusMu.Unlock()
 	req.Action, req.URL, req.PageInstanceID = "start_comment_snapshot", page.Href, page.PageInstanceID
 	// A lost ACK leaves the task pending; only its page can confirm completion/stop.
@@ -34,13 +46,26 @@ func (h *Hub) StartCommentSnapshot(req DOMActionBody) error {
 		return err
 	}
 	var ack struct {
-		Success bool   `json:"success"`
+		Success *bool  `json:"success"`
 		Message string `json:"message"`
 	}
-	if json.Unmarshal(data, &ack) == nil && !ack.Success {
-		status := h.GetCommentSnapshotStatus(req.TaskID)
-		status.Done, status.Stopped, status.StopReason, status.Message = true, true, "start_rejected", ack.Message
-		h.SetCommentSnapshotStatus(req.TaskID, status)
+	if json.Unmarshal(data, &ack) != nil || ack.Success == nil {
+		return fmt.Errorf("快照启动未确认")
+	}
+	h.commentSnapshotStatusMu.Lock()
+	defer h.commentSnapshotStatusMu.Unlock()
+	// 页面进度或停止回调可能早于 ACK 到达，不能覆盖已经更新的状态。
+	if h.commentSnapshotStatus[req.TaskID] == pending {
+		pending.startPending = false
+		pending.UpdatedAt = time.Now().Unix()
+		pending.Message = "采集中"
+		if !*ack.Success {
+			pending.Done, pending.Stopped = true, true
+			pending.StopReason, pending.Message = SnapshotStartRejected, ack.Message
+		}
+	}
+	if !*ack.Success {
+		return fmt.Errorf("快照启动被拒绝：%s", ack.Message)
 	}
 	return nil
 }

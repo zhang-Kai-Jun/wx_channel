@@ -1,7 +1,9 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -25,6 +27,7 @@ import (
 	"wx_channel/internal/diagnostics"
 	"wx_channel/internal/domainpolicy"
 	"wx_channel/internal/handlers"
+	"wx_channel/internal/liteapp"
 	"wx_channel/internal/processproxy"
 	"wx_channel/internal/router"
 	"wx_channel/internal/services"
@@ -44,9 +47,13 @@ type App struct {
 	CurrentPageURL string
 	LogInitMsg     string
 
+	upstreamProxyURL string
+
 	// 处理器
 	APIHandler        *handlers.APIHandler
 	ScriptHandler     *handlers.ScriptHandler
+	LiteAppHandler    *handlers.LiteAppHandler
+	CDNProxyHandler   *handlers.CDNProxyHandler
 	CommentHandler    *handlers.CommentHandler
 	ConsoleAPIHandler *handlers.ConsoleAPIHandler
 	WebSocketHandler  *handlers.WebSocketHandler
@@ -118,7 +125,7 @@ func (app *App) initDataStore() error {
 }
 
 // Run 启动应用
-func (app *App) Run() {
+func (app *App) Run() (runErr error) {
 	os_env := runtime.GOOS
 	stopSessionDiagnostics := diagnostics.StartSessionMonitor(func(sample diagnostics.SessionSample) {
 		record, err := json.Marshal(sample)
@@ -132,17 +139,19 @@ func (app *App) Run() {
 	app.Sunny.SetPort(app.Port)
 
 	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(signalChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer signal.Stop(signalChan)
 
 	if err := app.initDataStore(); err != nil {
-		utils.HandleError(err, "初始化采集数据库")
-		return
-	} else {
-		if app.LogInitMsg != "" {
-			utils.Info(app.LogInitMsg)
-			app.LogInitMsg = ""
+		if os_env == "darwin" {
+			return fmt.Errorf("初始化采集数据库: %w", err)
 		}
+		utils.HandleError(err, "初始化采集数据库")
+		return nil
+	}
+	if app.LogInitMsg != "" {
+		utils.Info(app.LogInitMsg)
+		app.LogInitMsg = ""
 	}
 	defer database.Close()
 
@@ -180,17 +189,7 @@ func (app *App) Run() {
 		assets.KeepAliveJS,
 		app.Version,
 	)
-
-	// 初始化拦截器
-	app.requestInterceptors = []router.Interceptor{
-		app.StaticFileHandler,
-		app.APIRouter,
-		app.APIHandler,
-		app.CommentHandler,
-	}
-	app.responseInterceptors = []router.Interceptor{
-		app.ScriptHandler,
-	}
+	app.configurePageInterceptors(os_env)
 
 	existing, err1 := certificate.CheckCertificate("SunnyNet")
 	if err1 != nil {
@@ -218,20 +217,38 @@ func (app *App) Run() {
 	} else {
 		utils.Info("✓ 证书已存在，无需重新安装。")
 	}
+	if os_env == "darwin" {
+		trusted, err := certificate.CheckCertificate("SunnyNet")
+		if err != nil {
+			return fmt.Errorf("视频号证书信任验证失败，未启用系统代理: %w", err)
+		}
+		if !trusted {
+			return fmt.Errorf("视频号证书未受 macOS 信任，未启用系统代理")
+		}
+	}
 
 	// 1. 立即启动核心驱动
-	app.Sunny.SetGoCallback(GlobalHttpCallback, nil, nil, nil)
+	var stopUpstreamRelay func()
+	app.upstreamProxyURL, stopUpstreamRelay = startMacUpstreamRelay()
+	defer stopUpstreamRelay()
+
+	app.Sunny.SetGoCallback(GlobalHttpCallback, liteAppTCPCallback(), nil, nil)
 	sunnyErr := app.Sunny.Start().Error
 	if sunnyErr != nil {
+		if os_env == "darwin" {
+			return fmt.Errorf("启动代理核心失败: %w", sunnyErr)
+		}
 		utils.LogError("启动代理核心失败: %v", sunnyErr)
-		return
+		return nil
 	}
 	defer app.Sunny.Close()
+
+	proxyModeLabel := "进程代理"
 	if os_env == "windows" {
 		changed, err := processproxy.CleanupLegacySystemProxy(app.Port)
 		if err != nil {
 			utils.LogError("%v", err)
-			return
+			return nil
 		}
 		if changed {
 			utils.Info("✓ 已清理指向本服务端口的旧系统代理，保留其他代理设置")
@@ -240,10 +257,32 @@ func (app *App) Run() {
 		cleanup, err := configureWindowsProxy(app.Cfg.ProxyMode, app.Sunny)
 		if err != nil {
 			utils.LogError("%v", err)
-			return
+			return nil
 		}
 		defer cleanup()
 		utils.Info("✓ 视频号进程驱动已就绪，仅接管经路径和归属核验的微信 PID")
+	} else if os_env == "darwin" {
+		proxyModeLabel = "系统代理"
+		app.Cfg.ProxyMode = "system"
+		serviceName, warnMsg := proxy.ProxyTargetDescriptionInMacOS("")
+		if warnMsg != "" {
+			utils.Warn("%s", warnMsg)
+		}
+		macProxySettings := proxy.ProxySettings{
+			Device:   serviceName,
+			Hostname: "127.0.0.1",
+			Port:     strconv.Itoa(app.Port),
+		}
+		restore, err := proxy.EnableSelectiveProxyInMacOS(macProxySettings)
+		if err != nil {
+			return fmt.Errorf("配置 macOS 系统代理失败: %w", err)
+		}
+		defer func() {
+			if err := restore(); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("还原 macOS 系统代理失败: %w", err))
+			}
+		}()
+		utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
 	}
 
 	// 2. 立即渲染界面面板 (不再受网络连接阻塞)
@@ -252,9 +291,13 @@ func (app *App) Run() {
 	utils.PrintSeparator()
 	utils.PrintLabelValue("⏳", "服务状态", "已启动")
 	utils.PrintLabelValue("🔌", "代理端口", app.Port)
-	utils.PrintLabelValue("📱", "支持平台", "微信视频号")
+	supportedPages := "微信视频号"
+	if os_env == "darwin" {
+		supportedPages += " (Web / LiteApp)"
+	}
+	utils.PrintLabelValue("📱", "支持平台", supportedPages)
 
-	utils.LogSystemStart(app.Port, "进程代理")
+	utils.LogSystemStart(app.Port, proxyModeLabel)
 
 	// 3. 立即启动各类后台服务
 	go app.WSHub.Run()
@@ -262,6 +305,9 @@ func (app *App) Run() {
 
 	wsPort := app.Port + 1
 	go app.startWebSocketServer(wsPort)
+
+	// 微信内置浏览器重启后即可连接服务。
+	liteapp.StartCacheCleanup(context.Background())
 
 	// 启动 Windows 自动独立窗口监听
 	if os_env == "windows" {
@@ -276,11 +322,8 @@ func (app *App) Run() {
 		utils.Info("雷达服务未启用 (radar_enabled: false)")
 	}
 
-	// 4. 【异步】处理 Windows 代理和连通性检查 (不阻塞主线程)
+	// 4. 【异步】执行连通性检查 (不阻塞主线程)
 	go func() {
-		// 如果是 Windows，根据模式启动代理
-		// 页面入口提示与代理模式无关，保留微信 4.x 网页版适配。
-
 		// 执行连通性自检
 		time.Sleep(1 * time.Second)
 		proxy_server := fmt.Sprintf("127.0.0.1:%v", app.Port)
@@ -305,14 +348,12 @@ func (app *App) Run() {
 
 	sig := <-signalChan
 	utils.LogSystemShutdown(fmt.Sprintf("收到信号: %v", sig))
-	if os_env == "darwin" {
-		proxy.DisableProxyInMacOS(proxy.ProxySettings{Hostname: "127.0.0.1", Port: strconv.Itoa(app.Port)})
-	}
 
 	// 清理服务
 	if app.RadarService != nil {
 		app.RadarService.Stop()
 	}
+	return nil
 }
 
 // GlobalHttpCallback 桥接到单例 app 实例
@@ -356,6 +397,11 @@ func (app *App) HandleRequest(Conn *SunnyNet.HttpConn) {
 			if interceptor != nil && interceptor.Handle(Conn) {
 				return
 			}
+		}
+
+		// macOS 下为目标域名启用本地多 IP 竞速上游转发器，避免 SunnyNet 缓存命中黑洞 CDN IP
+		if app.upstreamProxyURL != "" && domainpolicy.IsTargetHost(host) {
+			Conn.SetAgent(app.upstreamProxyURL)
 		}
 	} else if Conn.Type == public.HttpResponseOK {
 		if domainpolicy.IsTargetHost(host) && Conn.Response != nil {

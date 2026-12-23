@@ -7,8 +7,8 @@ const { JSDOM } = createRequire(import.meta.url)('jsdom');
 const source = fs.readFileSync(new URL('../internal/assets/inject/api_client.js', import.meta.url), 'utf8');
 const script = source.slice(0, source.indexOf('// 自动初始化')) + source.slice(source.indexOf('window.__wx_selectors__ ='));
 const form = '<button aria-label="评论，1"></button><div class="input-box"><textarea class="weui-textarea"></textarea><button aria-label="发送" role="button">发送</button></div>';
-function setup(html: string, onWait = (_window: any, _ms: number) => {}) {
-  const dom = new JSDOM(html, { url: 'https://channels.weixin.qq.com/web/pages/feed?oid=A' });
+function setup(html: string, onWait = (_window: any, _ms: number) => {}, url = 'https://channels.weixin.qq.com/web/pages/feed?oid=A') {
+  const dom = new JSDOM(html, { url });
   const { window } = dom;
   window.WXU = { API: {}, API2: {} };
   window.scrollBy = () => {};
@@ -28,6 +28,28 @@ test('作品上报从当前 DOM 取得 ID，不能取隐藏旧作品或主页作
   try {
     assert.equal(f.client.collectClientState().work_id, '12345678901234567890');
     f.window.history.replaceState({}, '', '/web/pages/profile');
+    assert.equal(f.client.collectClientState().work_id, '');
+  } finally { f.close(); }
+});
+
+test('LiteApp 作品页上报当前播放区域的作品 ID 并拒绝其他作品', async () => {
+  const f = setup(
+    '<div class="slides-item" hidden><div id="flow-feed-old"></div></div><div class="slides-item"><div id="flow-feed-15043072058818825884"></div></div>',
+    undefined,
+    'https://liteapp.weixin.qq.com/a/finder/wxalite28e098851253e34f4777f7ca024236fd/pages/lite/feed?oid=test',
+  );
+  try {
+    f.window.__wx_channels_store__ = { profile: { id: 'stale-store-work' } };
+    const state = f.client.collectClientState();
+    assert.equal(state.work_id, '15043072058818825884');
+    const result = await f.run('get_status');
+    assert.equal(result.work_id, state.work_id);
+    const request = { action:'do_like', page_instance_id:state.page_instance_id, url:state.href };
+    assert.equal(f.client.domIdentityFailure({ ...request, work_id:state.work_id }), null);
+    assert.equal(f.client.domIdentityFailure({ ...request, work_id:'stale-store-work' })?.reason, 'work_mismatch');
+    f.window.document.querySelector('#flow-feed-15043072058818825884').remove();
+    assert.equal(f.client.collectClientState().work_id, '');
+    f.window.history.replaceState({}, '', '../lite/profile');
     assert.equal(f.client.collectClientState().work_id, '');
   } finally { f.close(); }
 });

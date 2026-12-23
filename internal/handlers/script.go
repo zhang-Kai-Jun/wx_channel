@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,17 +26,49 @@ import (
 
 // ScriptHandler JavaScript注入处理器
 type ScriptHandler struct {
-	coreJS      []byte
-	homeJS      []byte
-	feedJS      []byte
-	profileJS   []byte
-	searchJS    []byte
-	mittJS      []byte
-	eventbusJS  []byte
-	utilsJS     []byte
-	apiClientJS []byte
-	keepAliveJS []byte
-	version     string
+	platform         string
+	coreJS           []byte
+	homeJS           []byte
+	feedJS           []byte
+	profileJS        []byte
+	searchJS         []byte
+	mittJS           []byte
+	eventbusJS       []byte
+	utilsJS          []byte
+	apiClientJS      []byte
+	keepAliveJS      []byte
+	liteAppRuntimeJS []byte
+	version          string
+}
+
+// SetLiteAppRuntimeScript 设置 LiteApp 寄生注入引导脚本（拼接在 libpag.js 末尾）。
+func (h *ScriptHandler) SetLiteAppRuntimeScript(script []byte) {
+	if h == nil {
+		return
+	}
+	h.liteAppRuntimeJS = script
+}
+
+// RewriteJSBody 供普通响应和 CDN 共用：Windows Web 跳转保护、LiteApp 注入及 API Hook。
+func (h *ScriptHandler) RewriteJSBody(host, path string, body []byte) ([]byte, bool) {
+	if h.targetOS() == "darwin" && domainpolicy.IsLiteAppSDKResource(host, path) {
+		if len(h.liteAppRuntimeJS) == 0 {
+			return body, false
+		}
+		injected := string(body) + "\n;" + string(h.liteAppRuntimeJS)
+		utils.Info("[LiteApp] 已向 %s 注入 liteapp_runtime.js", path)
+		return []byte(injected), true
+	}
+	if !h.isJavaScriptResource(host, path) {
+		return body, false
+	}
+	content := h.rewriteWindowsJSReferences(string(body))
+	content = h.rewriteWindowsFeedLinks(content)
+	content, _ = h.handleVirtualSvgIcons(path, content)
+	if content == string(body) {
+		return body, false
+	}
+	return []byte(content), true
 }
 
 // NewScriptHandler 创建脚本处理器
@@ -64,6 +95,9 @@ func (h *ScriptHandler) getConfig() *config.Config {
 
 // Handle implements router.Interceptor
 func (h *ScriptHandler) Handle(Conn *SunnyNet.HttpConn) (handled bool) {
+	if h.targetOS() == "darwin" {
+		h.logMacPageError(Conn)
+	}
 
 	if Conn == nil || Conn.Type != sunnyPublic.HttpResponseOK {
 		return false
@@ -79,16 +113,8 @@ func (h *ScriptHandler) Handle(Conn *SunnyNet.HttpConn) (handled bool) {
 		return false
 	}
 
-	// 针对 301/302 重定向到 channels.weixin.qq.com 的请求，确保 Location 追加 skipLiteApp=1
 	if Conn.Response != nil && Conn.Response.StatusCode >= 300 && Conn.Response.StatusCode < 400 {
-		loc := getResponseHeaderCaseInsensitive(Conn.Response.Header, "Location")
-		parsed, err := url.Parse(loc)
-		if err == nil && parsed.Hostname() == "channels.weixin.qq.com" && parsed.Query().Get("skipLiteApp") != "1" {
-			query := parsed.Query()
-			query.Set("skipLiteApp", "1")
-			parsed.RawQuery = query.Encode()
-			Conn.Response.Header.Set("Location", parsed.String())
-		}
+		h.rewriteWindowsRedirect(Conn)
 		return false
 	}
 
@@ -98,7 +124,7 @@ func (h *ScriptHandler) Handle(Conn *SunnyNet.HttpConn) (handled bool) {
 	}
 	contentType := strings.ToLower(getResponseHeaderCaseInsensitive(Conn.Response.Header, "Content-Type"))
 	canRewrite := (domainpolicy.IsChannelPage(host, path) && strings.Contains(contentType, "text/html")) ||
-		(domainpolicy.IsJavaScriptResource(host, path) && (strings.Contains(contentType, "javascript") || strings.Contains(contentType, "ecmascript")))
+		(h.isJavaScriptResource(host, path) && (strings.Contains(contentType, "javascript") || strings.Contains(contentType, "ecmascript")))
 	if !canRewrite || Conn.Response.StatusCode != http.StatusOK ||
 		getResponseHeaderCaseInsensitive(Conn.Response.Header, "Content-Disposition") != "" ||
 		Conn.Response.ContentLength > maxRewriteBodySize {
@@ -250,13 +276,7 @@ func (h *ScriptHandler) handleHTMLResponse(Conn *SunnyNet.HttpConn, host, path s
 		return false
 	}
 
-	html := string(body)
-
-	// 添加版本号到JS引用
-	scriptReg1 := regexp.MustCompile(`src="([^"]{1,})\.js"`)
-	html = scriptReg1.ReplaceAllString(html, `src="$1.js`+h.version+`"`)
-	scriptReg2 := regexp.MustCompile(`href="([^"]{1,})\.js"`)
-	html = scriptReg2.ReplaceAllString(html, `href="$1.js`+h.version+`"`)
+	html := h.rewriteWindowsHTMLReferences(string(body))
 	Conn.Response.Header.Set("__debug", "append_script")
 
 	cleanPath := strings.TrimSuffix(path, "/")
@@ -265,6 +285,18 @@ func (h *ScriptHandler) handleHTMLResponse(Conn *SunnyNet.HttpConn, host, path s
 	if isChannelPage {
 		// 根据页面路径注入不同的脚本
 		injectedScripts := h.buildInjectedScripts(cleanPath)
+		if h.targetOS() == "darwin" && strings.HasPrefix(cleanPath, "/web/pages/") {
+			updated, importMap, err := versionWebAPIBundle(html)
+			if err != nil {
+				utils.Warn("[Web API] 无法生成模块加载地址，页面=%s: %v", cleanPath, err)
+			} else if importMap != "" {
+				html = updated
+				injectedScripts = importMap + "\n" + injectedScripts
+				utils.Info("[Web API] 已为当前页面更新业务模块加载地址，页面=%s", cleanPath)
+			} else if cleanPath == "/web/pages/feed" {
+				utils.Warn("[Web API] 首页 HTML 未声明已知业务模块，页面=%s", cleanPath)
+			}
+		}
 
 		// 宽容匹配 <head>
 		headIdx := strings.Index(strings.ToLower(html), "<head>")
@@ -291,7 +323,7 @@ func (h *ScriptHandler) HandleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 }
 
 func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, path string, rawBody []byte, timing *responseRewriteTiming) bool {
-	if !domainpolicy.IsJavaScriptResource(host, path) {
+	if !h.isJavaScriptResource(host, path) {
 		return false
 	}
 	contentType := strings.ToLower(getResponseHeaderCaseInsensitive(Conn.Response.Header, "Content-Type"))
@@ -306,47 +338,42 @@ func (h *ScriptHandler) handleJavaScriptResponse(Conn *SunnyNet.HttpConn, host, 
 		return false
 	}
 
+	if h.targetOS() == "darwin" && domainpolicy.IsLiteAppSDKResource(host, path) {
+		if Conn.Request.Method != http.MethodGet {
+			return false
+		}
+		rewritten, ok := h.RewriteJSBody(host, path, body)
+		if !ok {
+			return false
+		}
+		cleanModifiedResponseHeaders(Conn)
+		Conn.Response.Header.Del("ETag")
+		Conn.Response.Header.Del("Last-Modified")
+		Conn.Response.Header.Set("Cache-Control", "no-store")
+		Conn.Response.Header.Set("__debug", "liteapp_runtime")
+		Conn.Response.Body = io.NopCloser(bytes.NewBuffer(rewritten))
+		return true
+	}
+
 	// 记录所有JS文件的加载（用于调试）
 	utils.Info("[JS文件] Host=%s Path=%s", host, path)
 
 	// 保存关键的 JS 文件到本地以便分析
 	h.saveJavaScriptFile(path, body)
 
-	content := string(body)
-
-	// 添加版本号到JS引用
-	depReg := regexp.MustCompile(`"js/([^"]{1,})\.js"`)
-	fromReg := regexp.MustCompile(`from\s*"([^"]{1,})\.js"`)
-	lazyImportReg := regexp.MustCompile(`import\("([^"]{1,})\.js"\)`)
-	importReg := regexp.MustCompile(`import\s*"([^"]{1,})\.js"`)
-	content = fromReg.ReplaceAllString(content, `from "$1.js`+h.version+`"`)
-	content = depReg.ReplaceAllString(content, `"js/$1.js`+h.version+`"`)
-	content = lazyImportReg.ReplaceAllString(content, `import("$1.js`+h.version+`")`)
-	content = importReg.ReplaceAllString(content, `import "$1.js`+h.version+`"`)
-
-	// 针对前端页面中的视频详情跳转链接，自动注入 skipLiteApp=1，避免微信打开本地 LiteApp 离线包导致无网络请求
-	if strings.Contains(content, "channels.weixin.qq.com/web/pages/feed?") && !strings.Contains(content, "skipLiteApp=1") {
-		content = strings.ReplaceAll(content, "channels.weixin.qq.com/web/pages/feed?", "channels.weixin.qq.com/web/pages/feed?skipLiteApp=1&")
-		utils.Info("[JS改写] 已为 %s 中的 feed 跳转链接注入 skipLiteApp=1", path)
-	}
-
-	// 处理不同的JS文件
-	content, _ = h.handleVirtualSvgIcons(path, content)
-	if content == string(body) {
+	rewritten, changed := h.RewriteJSBody(host, path, body)
+	if !changed {
 		return false
 	}
 
 	Conn.Response.Header.Set("__debug", "replace_script")
 	cleanModifiedResponseHeaders(Conn)
-	Conn.Response.Body = io.NopCloser(bytes.NewBuffer([]byte(content)))
+	Conn.Response.Body = io.NopCloser(bytes.NewBuffer(rewritten))
 	return true
 }
 
 // buildInjectedScripts 构建所有需要注入的脚本（根据页面路径注入不同脚本）
 func (h *ScriptHandler) buildInjectedScripts(path string) string {
-	// 异常监听先于桥接和采集脚本安装，桥接仍先于微信原生脚本执行。
-	bridgeHookScript := h.getBridgeHookScript()
-
 	// 日志面板脚本（必须在最前面，以便拦截所有console输出）- 所有页面都需要
 	logPanelScript := h.getLogPanelScript()
 
@@ -357,6 +384,11 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 
 	// API 客户端脚本 - 必须在其他脚本之前加载
 	apiClientScript := fmt.Sprintf(`<script>%s</script>`, string(h.apiClientJS))
+	if h.targetOS() == "darwin" {
+		apiClientScript = strings.Replace(apiClientScript, "var el = validCards[cardIndex];", "var el = validCards[cardIndex]; perfLog('navigation_card_selected', { index: cardIndex, cards: validCards.length, connected: el.isConnected });", 1)
+		apiClientScript = strings.Replace(apiClientScript, "el.click();", "try { perfLog('navigation_click', { index: cardIndex, connected: el.isConnected }); el.click(); perfLog('navigation_click_returned', { index: cardIndex }); } catch (clickError) { perfLog('navigation_click_failed', { index: cardIndex, error_name: clickError.name }); throw clickError; }", 1)
+		apiClientScript = strings.Replace(apiClientScript, "console.error('[API客户端] 未找到索引 ' + cardIndex", "perfLog('navigation_card_missing', { index: cardIndex, cards: validCards.length }); console.error('[API客户端] 未找到索引 ' + cardIndex", 1)
+	}
 
 	// 页面保活脚本 - 防止页面休眠
 	keepAliveScript := fmt.Sprintf(`<script>%s</script>`, string(h.keepAliveJS))
@@ -371,11 +403,17 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 	// 捕获URL脚本 - 所有页面都需要
 	captureUrlScript := h.getCaptureUrlScript()
 
-	// 保存页面内容脚本 - 所有页面都需要（用于保存快照）
-	savePageContentScript := h.getSavePageContentScript()
+	// Mac 仅在明确启用页面快照时注入保存脚本，避免无用的整页上传触发代理 TCP 降级。
+	// Windows 保持现有注入行为。
+	var savePageContentScript string
+	if h.targetOS() != "darwin" {
+		savePageContentScript = h.getSavePageContentScript()
+	} else if cfg := h.getConfig(); cfg != nil && cfg.SavePageSnapshot {
+		savePageContentScript = h.getMacSavePageContentScript()
+	}
 
 	// 基础脚本（所有页面都需要）
-	baseScripts := h.getPerformanceDiagnosticsScript() + bridgeHookScript + logPanelScript + mittScript + eventbusScript + utilsScript + apiClientScript + keepAliveScript + coreScript + feedScript + profileScript + searchScript + homeScript + captureUrlScript + savePageContentScript
+	baseScripts := h.getPerformanceDiagnosticsScript() + h.windowsNavigationScript() + logPanelScript + mittScript + eventbusScript + utilsScript + apiClientScript + keepAliveScript + coreScript + feedScript + profileScript + searchScript + homeScript + captureUrlScript + savePageContentScript
 
 	// 根据页面路径决定是否注入特定脚本
 	var pageSpecificScripts string
@@ -430,46 +468,6 @@ setTimeout(function() {
 </script>`
 
 	return baseScripts + pageSpecificScripts + initScript
-}
-
-// getBridgeHookScript 拦截微信 JSBridge，确保所有跳转自动携带 skipLiteApp=1，避免跳转到本地无网络请求的 LiteApp 容器
-func (h *ScriptHandler) getBridgeHookScript() string {
-	return `<script>
-(function() {
-	function hookBridge(b) {
-		if (!b || b.__skip_liteapp_hooked) return;
-		b.__skip_liteapp_hooked = true;
-		var orig = b.invoke;
-		if (typeof orig === 'function') {
-			b.invoke = function(action, params, callback) {
-				if (action === 'openUrlWithExtraWebview' && params && params.url) {
-					if (params.url.indexOf('channels.weixin.qq.com') !== -1 && params.url.indexOf('skipLiteApp=1') === -1) {
-						params.url += (params.url.indexOf('?') !== -1 ? '&' : '?') + 'skipLiteApp=1';
-						console.log('[WeixinJSBridge Hook] 已为 openUrlWithExtraWebview 追加 skipLiteApp=1:', params.url);
-					}
-				}
-				return orig.apply(this, arguments);
-			};
-		}
-	}
-	if (window.WeixinJSBridge) {
-		hookBridge(window.WeixinJSBridge);
-	} else {
-		var _b = undefined;
-		try {
-			Object.defineProperty(window, 'WeixinJSBridge', {
-				configurable: true,
-				enumerable: true,
-				get: function() { return _b; },
-				set: function(v) { _b = v; hookBridge(v); }
-			});
-		} catch(e) {}
-		document.addEventListener('WeixinJSBridgeReady', function() {
-			hookBridge(window.WeixinJSBridge);
-		});
-	}
-})();
-</script>`
 }
 
 // getCaptureUrlScript 获取捕获完整URL的脚本
@@ -592,6 +590,39 @@ func (h *ScriptHandler) getSavePageContentScript() string {
 		window.__wx_trigger_save_page(2000);
 	}, 8000);
 	</script>`
+}
+
+// getMacSavePageContentScript 在启用快照时限制请求体大小，避免 SunnyNet 将超限连接降级为原始 TCP。
+// Windows 仍使用原脚本，保持现有注入内容不变。
+func (h *ScriptHandler) getMacSavePageContentScript() string {
+	script := h.getSavePageContentScript()
+	const original = `fetch("/__wx_channels_api/save_page_content", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json"
+				},
+				body: JSON.stringify({
+					url: currentUrl,
+					html: fullHtml,
+					timestamp: new Date().getTime()
+				})`
+	const limited = `var payload = JSON.stringify({
+				url: currentUrl,
+				html: fullHtml,
+				timestamp: new Date().getTime()
+			});
+			var payloadBytes = new Blob([payload]).size;
+			if (payloadBytes > 14 * 1024 * 1024) {
+				console.warn("[PageSave] 页面快照过大，跳过上传:", payloadBytes);
+				return;
+			}
+			fetch("/__wx_channels_api/save_page_content", {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json"
+				},
+				body: payload`
+	return strings.Replace(script, original, limited, 1)
 }
 
 // handleVirtualSvgIcons 处理virtual_svg-icons-register JS文件

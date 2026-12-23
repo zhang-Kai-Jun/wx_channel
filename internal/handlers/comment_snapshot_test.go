@@ -94,3 +94,39 @@ func TestSnapshotFileRetainsCollectionAndCompleteness(t *testing.T) {
 		t.Fatalf("snapshot metadata lost: %s", data)
 	}
 }
+
+func TestSnapshotStartHTTPDistinguishesRejectionFromUnknownReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   *websocket.CommentSnapshotStatus
+		accepted bool
+	}{
+		{"no_dispatch", nil, false},
+		{"rejected", &websocket.CommentSnapshotStatus{Done: true, Stopped: true, StopReason: websocket.SnapshotStartRejected}, false},
+		{"unconfirmed", &websocket.CommentSnapshotStatus{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := websocket.NewHub(nil)
+			if tc.status != nil {
+				tc.status.CollectionID = "a"
+				hub.SetCommentSnapshotStatus("snap", tc.status)
+			}
+			// A retry after the page disconnects must preserve the original admission decision.
+			h := NewAPIHandler(&config.Config{}, hub)
+			body := `{"action":"trigger_comment_snapshot","collection_id":"a","task_id":"snap"}`
+			conn := &SunnyNet.HttpConn{Type: public.HttpSendRequest,
+				Request: httptest.NewRequest("POST", "http://127.0.0.1:2025/__wx_channels_api/action", strings.NewReader(body))}
+			if !h.Handle(conn) || conn.Response == nil {
+				t.Fatal("no snapshot response")
+			}
+			defer conn.Response.Body.Close()
+			var result map[string]any
+			if err := json.NewDecoder(conn.Response.Body).Decode(&result); err != nil {
+				t.Fatal(err)
+			}
+			if conn.Response.StatusCode != 409 || result["success"] != false || result["accepted"] != tc.accepted {
+				t.Fatalf("unexpected snapshot response: HTTP %d, %+v", conn.Response.StatusCode, result)
+			}
+		})
+	}
+}

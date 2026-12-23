@@ -1,10 +1,11 @@
 package cmd
 
 import (
-	"fmt"
 	"os"
+
 	"wx_channel/internal/app"
 	"wx_channel/internal/config"
+	"wx_channel/internal/utils"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -20,7 +21,7 @@ var rootCmd = &cobra.Command{
 	Use:   "wx_channel",
 	Short: "WeChat Channel Assistant",
 	Long:  `A local tool for WeChat Channels data collection, search, and page automation.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, _ []string) error {
 		cfg := config.Load()
 		// 应用标志到配置
 		if port != 0 {
@@ -29,7 +30,12 @@ var rootCmd = &cobra.Command{
 
 		// 创建并运行应用
 		application := app.NewApp(cfg)
-		application.Run()
+		cmd.SilenceUsage = true
+		err := application.Run()
+		if err != nil {
+			utils.LogFileError(err)
+		}
+		return err
 	},
 }
 
@@ -38,7 +44,6 @@ func Execute() {
 	cobra.MousetrapHelpText = ""
 
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Println(err)
 		os.Exit(1)
 	}
 }
@@ -60,5 +65,5 @@ func initConfig() {
 	if cfgFile != "" {
 		viper.SetConfigFile(cfgFile)
 	}
-	// 配置加载由 config.Load() 在 rootCmd.Run 中完成
+	// 配置加载由 config.Load() 在 rootCmd.RunE 中完成
 }

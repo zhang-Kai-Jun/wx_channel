@@ -21,7 +21,11 @@ hub_server/docs/
 
 *.exe
 *.exe~
+wx_channel_darwin_*
+sph_search/mac/sph_search_darwin_*
 *.dll
+!third_party/sunnynet/Resource/nfapi/dll/win32/nfapi.dll
+!third_party/sunnynet/Resource/nfapi/dll/x64/nfapi.dll
 *.so
 *.dylib
 
@@ -123,6 +127,8 @@ download_records.csv
 
 scripts/*
 !scripts/publish-release.ps1
+!scripts/publish-release-darwin.sh
+!scripts/sign-video-channel-darwin.sh
 
 
 help_output.txt

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 // APIHandler API请求处理器
 type APIHandler struct {
+	platform       string
 	cfg            *config.Config
 	currentURL     string
 	currentProfile map[string]interface{} // 存储当前视频的profile
@@ -58,7 +60,7 @@ func (h *APIHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	if Conn == nil || Conn.Request == nil || Conn.Request.URL == nil {
 		return false
 	}
-	if !domainpolicy.AllowsChannelAPI(domainpolicy.RequestHost(Conn.Request)) {
+	if !domainpolicy.AllowsChannelAPIForPlatform(domainpolicy.RequestHost(Conn.Request), h.targetOS()) {
 		return false
 	}
 
@@ -185,21 +187,35 @@ func (h *APIHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	return false
 }
 
+func applyChannelCORSHeadersForPlatform(headers http.Header, origin string, cfg *config.Config, platform string) {
+	if origin == "" {
+		return
+	}
+	if platform == "darwin" && (origin == domainpolicy.LiteAppOrigin || origin == "https://channels.weixin.qq.com") {
+		headers.Set("Access-Control-Allow-Origin", origin)
+		headers.Set("Vary", "Origin")
+		return
+	}
+	if cfg != nil {
+		for _, o := range cfg.AllowedOrigins {
+			if o == origin {
+				headers.Set("Access-Control-Allow-Origin", origin)
+				headers.Set("Vary", "Origin")
+				return
+			}
+		}
+	}
+}
+
 // handleCORS 处理CORS预检请求
 func (h *APIHandler) handleCORS(Conn *SunnyNet.HttpConn) {
 	headers := http.Header{}
 	headers.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		for _, o := range h.getConfig().AllowedOrigins {
-			if o == origin {
-				headers.Set("Access-Control-Allow-Origin", origin)
-				headers.Set("Vary", "Origin")
-				break
-			}
-		}
+	if h.targetOS() == "darwin" {
+		headers.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	}
+	headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
+	applyChannelCORSHeadersForPlatform(headers, Conn.Request.Header.Get("Origin"), h.getConfig(), h.targetOS())
 	Conn.StopRequest(204, "", headers)
 }
 
@@ -207,18 +223,7 @@ func (h *APIHandler) handleCORS(Conn *SunnyNet.HttpConn) {
 func (h *APIHandler) sendEmptyResponse(Conn *SunnyNet.HttpConn) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		if origin != "" {
-			for _, o := range h.getConfig().AllowedOrigins {
-				if o == origin {
-					headers.Set("Access-Control-Allow-Origin", origin)
-					headers.Set("Vary", "Origin")
-					break
-				}
-			}
-		}
-	}
+	applyChannelCORSHeadersForPlatform(headers, Conn.Request.Header.Get("Origin"), h.getConfig(), h.targetOS())
 	Conn.StopRequest(200, string(response.SuccessJSON(nil)), headers)
 }
 
@@ -227,18 +232,7 @@ func (h *APIHandler) sendErrorResponse(Conn *SunnyNet.HttpConn, err error) {
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("X-Content-Type-Options", "nosniff")
-	if h.getConfig() != nil && len(h.getConfig().AllowedOrigins) > 0 {
-		origin := Conn.Request.Header.Get("Origin")
-		if origin != "" {
-			for _, o := range h.getConfig().AllowedOrigins {
-				if o == origin {
-					headers.Set("Access-Control-Allow-Origin", origin)
-					headers.Set("Vary", "Origin")
-					break
-				}
-			}
-		}
-	}
+	applyChannelCORSHeadersForPlatform(headers, Conn.Request.Header.Get("Origin"), h.getConfig(), h.targetOS())
 	// 记录错误但不中断流程（实际响应错误给客户端）
 	utils.LogError("API Error: %v", err)
 	Conn.StopRequest(500, string(response.ErrorJSON(500, err.Error())), headers)
@@ -402,8 +396,12 @@ func (h *APIHandler) HandleDOMAction(Conn *SunnyNet.HttpConn) {
 		return
 	}
 
-	if req.Action == "open_link" {
+	if req.Action == "open_link" || req.Action == "open_mac_link" {
 		h.handleManualOpenLink(Conn, domReq)
+		return
+	}
+	if req.Action == "close_mac_current" {
+		h.handleMacCloseCurrent(Conn)
 		return
 	}
 
@@ -548,7 +546,8 @@ func (h *APIHandler) HandleDOMAction(Conn *SunnyNet.HttpConn) {
 		headers := http.Header{"Content-Type": {"application/json"}}
 		h.setCORSHeadersFromConn(Conn, headers)
 		if err != nil {
-			accepted := h.domActionHub.GetCommentSnapshotStatus(req.TaskID) != nil
+			status := h.domActionHub.GetCommentSnapshotStatus(req.TaskID)
+			accepted := status != nil && status.StopReason != websocket.SnapshotStartRejected
 			data, _ := json.Marshal(map[string]interface{}{"success": false, "accepted": accepted, "message": err.Error()})
 			Conn.StopRequest(409, string(data), headers)
 			return
@@ -1459,4 +1458,13 @@ func (h *APIHandler) HandleCancelSnapshot(Conn *SunnyNet.HttpConn) {
 	headers.Set("Content-Type", "application/json")
 	h.setCORSHeadersFromConn(Conn, headers)
 	Conn.StopRequest(200, `{"success":true,"message":"snapshot cancelled"}`, headers)
+}
+
+// Windows 评论响应保留 develop 的显式预检头。
+func applyCommentCORSHeaders(headers http.Header, origin string, cfg *config.Config) {
+	applyChannelCORSHeadersForPlatform(headers, origin, cfg, runtime.GOOS)
+	if runtime.GOOS == "windows" && headers.Get("Access-Control-Allow-Origin") != "" {
+		headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
+		headers.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	}
 }

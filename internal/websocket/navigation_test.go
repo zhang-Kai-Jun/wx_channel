@@ -18,6 +18,13 @@ func navigationClient(h *Hub, page string, order uint64, load int) *Client {
 
 func checkNavigationDispatch(t *testing.T, h *Hub, expected *Client, action string, call func() error) {
 	t.Helper()
+	if err := navigationReply(t, h, expected, action, `{"success":true}`, call); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func navigationReply(t *testing.T, h *Hub, expected *Client, action, reply string, call func() error) error {
+	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- call() }()
 	select {
@@ -34,15 +41,13 @@ func checkNavigationDispatch(t *testing.T, h *Hub, expected *Client, action stri
 		if !ok || body["action"] != action {
 			t.Fatalf("wrong action: %+v", req.Body)
 		}
-		h.SubmitResponse(APICallResponse{ID: req.ID, Data: json.RawMessage(`{"success":true}`)})
+		h.SubmitResponse(APICallResponse{ID: req.ID, Data: json.RawMessage(reply)})
 	case err := <-done:
 		t.Fatalf("call ended without dispatch: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("command was not sent to expected page")
 	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	return <-done
 }
 
 func TestManualNavigationAndTaskNavigationUseSeparateSelectors(t *testing.T) {
@@ -61,6 +66,29 @@ func TestManualNavigationAndTaskNavigationUseSeparateSelectors(t *testing.T) {
 			_, err := h.CallManualOpenLink("https://channels.weixin.qq.com/web/pages/profile", time.Second)
 			return err
 		})
+	}
+	checkNavigationDispatch(t, h, latest, "open_mac_link", func() error {
+		_, err := h.CallMacOpenLink("https://channels.weixin.qq.com/web/pages/profile", time.Second)
+		return err
+	})
+}
+
+func TestMacClosePrefersFeedAndLeavesHomeOpen(t *testing.T) {
+	h := NewHub(nil)
+	feed := navigationClient(h, "/a/finder/app/pages/lite/feed", 1, 0)
+	profile := navigationClient(h, profilePagePath, 2, 0)
+	home := navigationClient(h, "/a/finder/app/pages/lite/home", 3, 0)
+	h.clients[feed], h.clients[profile], h.clients[home] = true, true, true
+	closeCurrent := func() error {
+		_, err := h.CallMacCloseCurrent(time.Second)
+		return err
+	}
+	checkNavigationDispatch(t, h, feed, "close_mac_current", closeCurrent)
+	delete(h.clients, feed)
+	checkNavigationDispatch(t, h, profile, "close_mac_current", closeCurrent)
+	delete(h.clients, profile)
+	if err := closeCurrent(); err == nil {
+		t.Fatal("expected the home page to remain open")
 	}
 }
 

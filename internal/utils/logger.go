@@ -342,3 +342,8 @@ func (l *Logger) FileInfo(format string, args ...interface{}) {
 // LogFileInfo 仅记录到文件的信息日志(全局)
 func LogFileInfo(format string, args ...interface{}) {
 }
+
+// LogFileError 记录已通过 CLI 输出到标准错误的服务错误。
+func LogFileError(err error) {
+	GetLogger().fileLogger.Error().Err(err).Msg("服务退出")
+}

@@ -497,10 +497,10 @@ func (h *Hub) SendToSearchClients(action string, payload interface{}) error {
 		return err
 	}
 
-	// 找到所有搜索页客户端
+	// 找到所有搜索页客户端（兼容 /web/pages/s、/pages/s 及 LiteApp /pages/lite/s）
 	var searchClients []*Client
 	for client := range h.clients {
-		if client.pagePath == "/web/pages/s" {
+		if pagePathMatches(client.pagePath, searchPagePath) {
 			searchClients = append(searchClients, client)
 		}
 	}
@@ -715,7 +715,7 @@ func (h *Hub) GetSearchClientCount(count *int) {
 	defer h.mu.RUnlock()
 	*count = 0
 	for client := range h.clients {
-		if client.pagePath == "/web/pages/s" {
+		if pagePathMatches(client.pagePath, searchPagePath) {
 			*count++
 		}
 	}
@@ -1057,6 +1057,7 @@ type FetchCommentsData struct {
 // CommentSnapshotStatus 评论快照采集状态
 // 用于 Node.js 轮询等待浏览器完成采集
 type CommentSnapshotStatus struct {
+	startPending   bool   // 只在等待页面启动回执时为 true，不对外序列化
 	CollectionID   string `json:"collection_id,omitempty"`
 	PageInstanceID string `json:"page_instance_id,omitempty"`
 	URL            string `json:"url,omitempty"`

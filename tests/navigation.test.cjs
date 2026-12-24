@@ -30,7 +30,7 @@ for (const action of ['open_link', 'open_profile', 'enter_video']) {
         window, document: window.document, WebSocket: { OPEN: 1 }, AbortSignal,
         console: { log() {}, warn() {}, error() {} },
         setTimeout: () => { events.push('navigation-scheduled'); },
-        fetch: async () => { events.push('http'); return { ok: true }; },
+        fetch: async (url) => { if (!url.endsWith('/tip')) events.push('http'); return { ok: true }; },
       });
       try {
         const client = window.__wx_api_client;
@@ -87,6 +87,7 @@ for (const scenario of [
       console: { log() {}, warn() {}, error() {} },
       setTimeout: callback => pending.push(callback),
       fetch: async (_url, options) => {
+        if (_url.endsWith('/tip')) return { ok: true };
         events.push('http');
         responses.push(JSON.parse(options.body));
         return { ok: true };

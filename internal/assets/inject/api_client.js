@@ -1267,6 +1267,23 @@ window.__wx_api_client = {
           return;
         }
         if (body.action === 'enter_video') {
+          var navigationClient = this;
+          function logNavigation(stage, card, error) {
+            try {
+              var rect = card && card.getBoundingClientRect();
+              navigationClient.logSphDiagnostic('SphNav', stage, {
+                request_id: id, task_id: body.task_id || '', index: body.index || 0, elapsed_ms: Date.now() - receivedAt,
+                expected_page_instance_id: body.page_instance_id || '',
+                card: card ? { connected: card.isConnected, tag: card.tagName,
+                  ml_key: card.getAttribute('ml-key'),
+                  rect: { left: Math.round(rect.left), top: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
+                  visible_area: navigationClient.playbackVisibleArea(card),
+                  pointer_events: window.getComputedStyle(card).pointerEvents,
+                } : null,
+                error: error ? String(error.message || error).replace(/https?:\/\/[^\s"'<>]+/g, '[url]').slice(0, 240) : '',
+              });
+            } catch (_) { /* 诊断不可阻止点击或改变导航回执。 */ }
+          }
           // enter_video 也会导致页面跳转，通过 HTTP 回调确保响应快速到达
           // 优先使用作者页缓存（target=author），否则使用搜索页缓存
           var isAuthorTarget = body.target === 'author';
@@ -1282,12 +1299,14 @@ window.__wx_api_client = {
             profileCards = window.__wx_parsers__.getCardElements();
             var profileCard = profileCards[cardIndex];
             if (!profileCard) {
+              logNavigation('card_missing', null);
               this.sendResponse(id, { success: false, message: '未找到可点击的非直播视频' });
               return;
             }
             videoTitle = _normalizeText(window.__wx_parsers__.parseTitle(profileCard.outerHTML));
           }
           this.sendResponse(id, { success: true, accepted: true, message: '正在进入视频页面', videoTitle: videoTitle });
+          logNavigation('accepted', isProfilePage ? profileCard : null);
 
           // 延迟执行点击
           var self = this;
@@ -1374,12 +1393,25 @@ window.__wx_api_client = {
               var title = titleEl ? (titleEl.innerText || '').trim() : '无标题';
               console.log('[API客户端] 卡片标题: ' + title.substring(0, 50));
 
-              el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              try {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              } catch (error) {
+                logNavigation('scroll_failed', el, error);
+                throw error;
+              }
               setTimeout(function() {
-                el.click();
+                logNavigation('before_click', el);
+                try {
+                  el.click();
+                } catch (error) {
+                  logNavigation('click_failed', el, error);
+                  throw error;
+                }
+                logNavigation('click_returned', el);
                 console.log('[API客户端] 卡片已点击');
               }, 500);
             } else {
+              logNavigation('card_missing', null);
               console.error('[API客户端] 未找到索引 ' + cardIndex + ' 的卡片 (总共 ' + validCards.length + ')');
             }
           }, 100);
@@ -1505,6 +1537,64 @@ window.__wx_api_client = {
     var rect = element.getBoundingClientRect();
     return Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0)) *
       Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+  },
+
+  // 使用已有 tip 通道持久化结构化诊断；不记录链接查询参数、标题、昵称或 DOM 正文。
+  logSphDiagnostic: function(kind, stage, details) {
+    try {
+      var record = Object.assign({
+        event: kind, stage: stage, at_ms: Date.now(), page_instance_id: this.commentPageInstance(),
+        page_path: window.location.pathname, visibility: document.visibilityState,
+      }, details);
+      // Perf 前缀走已有落盘分支；普通 tip 只输出控制台，不能作为现场证据。
+      fetch('/__wx_channels_api/tip', {
+        method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ msg: '[Perf] ' + JSON.stringify(record) }),
+      }).catch(function() {});
+    } catch (_) { /* 日志通道失败不影响业务动作。 */ }
+  },
+
+  // 只读快照，不调用有去重状态副作用的 readPlaybackState，也不改变播放区域选择。
+  playbackRegionDiagnostics: function() {
+    var self = this;
+    var selected = this.getPlaybackScope();
+    var slides = Array.from(document.querySelectorAll('.slides-item'));
+    var regions = slides.length ? slides : [document];
+    var candidates = regions.slice(0, 12);
+    if (selected && candidates.indexOf(selected) < 0) candidates[candidates.length - 1] = selected;
+    return {
+      selection_rule: 'largest_visible_area_first_on_tie', selected_slide_index: slides.indexOf(selected), total_regions: regions.length,
+      truncated: regions.length > candidates.length,
+      candidates: candidates.map(function(scope) {
+        var feed = scope.querySelector('[id^="flow-feed-"]');
+        var media = Array.from(scope.querySelectorAll('video, audio'));
+        var rect = scope === document ? null : scope.getBoundingClientRect();
+        var style = scope === document ? null : window.getComputedStyle(scope);
+        var controls = function(selector) {
+          return Array.from(scope.querySelectorAll(selector)).filter(function(element) {
+            var control = element.closest('button, [role="button"]') || element;
+            return self.playbackVisibleArea(control) > 0 && !control.disabled && control.getAttribute('aria-disabled') !== 'true';
+          }).length;
+        };
+        return {
+          slide_index: slides.indexOf(scope), selected: scope === selected,
+          feed_id: feed ? feed.id.slice(0, 128) : '',
+          visible_area: scope === document ? null : self.playbackVisibleArea(scope),
+          rect: rect ? { left: Math.round(rect.left), top: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) } : null,
+          display: style && style.display, visibility: style && style.visibility, opacity: style && style.opacity,
+          active_hint: scope !== document && scope.matches('.active, .current, .swiper-slide-active, [aria-current="true"]'),
+          media_count: media.length,
+          media: media.slice(0, 4).map(function(element) {
+            var visual = element.tagName === 'AUDIO' ? element.closest('[ml-key="flow-image"], .slides-item') : element;
+            return { tag: element.tagName, paused: element.paused, ready_state: element.readyState,
+              ended: element.ended, current_time: element.currentTime, visible_area: self.playbackVisibleArea(visual) };
+          }),
+          media_truncated: media.length > 4,
+          pause_controls: controls('[aria-label*="暂停"], [data-action="pause"], [ml-key="flow-video-pause"], [class*="pause"][class*="btn"]'),
+          play_controls: controls('[aria-label="播放"], [data-action="play"], [ml-key="flow-video-play"]'),
+        };
+      }),
+    };
   },
 
   getPlaybackScope: function() {
@@ -1921,7 +2011,30 @@ window.__wx_api_client = {
         diagnostics: { action: action, confirmation_checks: 20, work_id: actionIdentity.work_id || '' }
       });
     }
-    if (action === 'pause_video') return this.pauseVideo();
+    if (action === 'pause_video') {
+      // 仅显式任务请求记录开始/结束，自动暂停的高频检查不新增日志。
+      var pauseRegions = function() {
+        try { return self.playbackRegionDiagnostics(); } catch (_) { return null; }
+      };
+      var logPause = function(stage, details) {
+        try { self.logSphDiagnostic('SphPause', stage, Object.assign({ request_id: requestId || '', task_id: body.task_id || '' }, details)); } catch (_) {}
+      };
+      logPause('requested', { regions: pauseRegions() });
+      try {
+        var pauseResult = await this.pauseVideo();
+        if (pauseResult && !pauseResult.success) {
+          pauseResult.diagnostics = Object.assign({}, pauseResult.diagnostics, { regions: pauseRegions() });
+        }
+        logPause('completed', { success: !!(pauseResult && pauseResult.success),
+          reason: pauseResult && pauseResult.reason || '', cancelled: !!(pauseResult && pauseResult.cancelled),
+          diagnostics: pauseResult && pauseResult.diagnostics || null });
+        return pauseResult;
+      } catch (error) {
+        logPause('exception', { regions: pauseRegions(),
+          error: String(error.message || error).replace(/https?:\/\/[^\s"'<>]+/g, '[url]').slice(0, 240) });
+        throw error;
+      }
+    }
     var target = body.target || 'video';
     var content = body.content || '';
     var index = body.index || 0;

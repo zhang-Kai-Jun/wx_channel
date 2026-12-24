@@ -306,8 +306,13 @@ func (app *App) Run() (runErr error) {
 	wsPort := app.Port + 1
 	go app.startWebSocketServer(wsPort)
 
-	// 微信内置浏览器重启后即可连接服务。
-	liteapp.StartCacheCleanup(context.Background())
+	if err := liteapp.StartCacheCleanup(context.Background()); err != nil {
+		return fmt.Errorf("视频号浏览器初始化失败: %w", err)
+	}
+	if os_env == "darwin" {
+		app.APIHandler.MarkBrowserReady()
+		utils.Info("✓ 视频号浏览器初始化完成，可以打开链接")
+	}
 
 	// 启动 Windows 自动独立窗口监听
 	if os_env == "windows" {

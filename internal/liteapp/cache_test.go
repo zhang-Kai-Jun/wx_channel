@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDarwinRemovesOnlyTargetScriptCache(t *testing.T) {
@@ -84,5 +86,37 @@ func TestWeChatAppExRestartFindsOnlyTheCacheOwnersBrowser(t *testing.T) {
 	}
 	if pid := findWeChatAppExPID(processes+"\n 30 1 501 /Applications/Other Copy/WeChat.app/Contents/MacOS/WeChat", "501"); pid != 0 {
 		t.Fatalf("selected an ambiguous WeChat instance: %d", pid)
+	}
+}
+
+func TestWaitBrowserExit(t *testing.T) {
+	// 用可控的子进程代替微信，验证存活时不能放行，退出后无需等新进程。
+	cmd := exec.Command("/bin/cat")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	process, err := os.FindProcess(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer process.Release()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if err := waitBrowserExit(ctx, process); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("live process: got %v, want deadline", err)
+	}
+	input.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := waitBrowserExit(ctx, process); err != nil {
+		t.Fatalf("exited process: %v", err)
 	}
 }

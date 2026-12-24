@@ -4,6 +4,7 @@ package liteapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -95,11 +96,10 @@ func cacheUser() (*user.User, error) {
 }
 
 // StartCacheCleanup restarts WeChatAppEx only after moving matching cache entries successfully.
-func StartCacheCleanup(ctx context.Context) {
+func StartCacheCleanup(ctx context.Context) error {
 	owner, err := cacheUser()
 	if err != nil {
-		utils.Warn("无法定位微信视频号脚本缓存目录：%v", err)
-		return
+		return fmt.Errorf("无法定位微信视频号脚本缓存目录: %w", err)
 	}
 	profilesRoot := filepath.Join(owner.HomeDir, "Library", "Containers", "com.tencent.xinWeChat", "Data", "Documents", "app_data", "radium", "web", "profiles")
 
@@ -107,28 +107,55 @@ func StartCacheCleanup(ctx context.Context) {
 	for _, backupDir := range res.backupDirs {
 		utils.Info("✓ 已移走微信视频号脚本缓存，备份：%s", backupDir)
 	}
-	if err != nil && ctx.Err() == nil {
-		utils.Warn("微信视频号脚本缓存处理未完成：%v", err)
+	if err != nil {
+		return fmt.Errorf("微信视频号脚本缓存处理未完成: %w", err)
 	}
-	if err != nil || len(res.backupDirs) == 0 || ctx.Err() != nil {
-		return
+	if len(res.backupDirs) == 0 || ctx.Err() != nil {
+		return ctx.Err()
 	}
 	pid, err := wechatAppExPID(ctx, owner.Uid)
 	if err != nil {
-		utils.Warn("%v", err)
-		return
+		return err
 	}
 	if pid == 0 || ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 	process, err := os.FindProcess(pid)
-	if err == nil {
-		defer process.Release()
-		err = process.Signal(syscall.SIGTERM)
-	}
 	if err != nil {
-		utils.Warn("重置微信内置浏览器失败：%v", err)
-		return
+		return err
+	}
+	defer process.Release()
+	if err := process.Signal(syscall.SIGTERM); err != nil {
+		if errors.Is(err, os.ErrProcessDone) {
+			return nil
+		}
+		return fmt.Errorf("重置微信内置浏览器失败: %w", err)
 	}
 	utils.Info("✓ 已请求重启微信内置浏览器 (WeChatAppEx) 以刷新注入")
+	// 发送信号时旧进程可能仍在接收开窗请求。新进程允许由首次开窗按需拉起。
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := waitBrowserExit(waitCtx, process); err != nil {
+		return fmt.Errorf("等待旧微信内置浏览器退出失败: %w", err)
+	}
+	return nil
+}
+
+func waitBrowserExit(ctx context.Context, process *os.Process) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err := process.Signal(syscall.Signal(0))
+		if errors.Is(err, os.ErrProcessDone) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }

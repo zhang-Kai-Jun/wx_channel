@@ -203,6 +203,7 @@ struct HealthStatus: Decodable {
         let apiReady: Bool
         let visible: Bool?
         let workID: String?
+        var shortLinkID: String? = nil
         let lastSeenAt: String?
         let instance: String
         let href: String
@@ -211,6 +212,7 @@ struct HealthStatus: Decodable {
             case pagePath = "page_path"
             case visible
             case workID = "work_id"
+            case shortLinkID = "short_link_id"
             case lastSeenAt = "last_seen_at"
             case apiReady = "api_ready"
             case instance = "page_instance_id"
@@ -258,7 +260,21 @@ struct HealthStatus: Decodable {
     }
 
     func readyTarget(_ target: URLComponents) -> Page? {
-        clientStatuses.first { page in
+        if target.host == "weixin.qq.com" {
+            // 只复用服务已关联到本次预览、页面实例和作品的详情页。短链原页本身不能算成功。
+            let parts = target.path.components(separatedBy: "/")
+            guard target.scheme == "https", target.user == nil, target.password == nil, target.port == nil,
+                  parts.count == 3, parts[1] == "sph", !parts[2].isEmpty else { return nil }
+            let feeds = clientStatuses.filter { page in
+                guard page.usable, let url = URLComponents(string: page.href), url.scheme == "https",
+                      url.user == nil, url.password == nil, url.port == nil, url.path == page.pagePath,
+                      channelRoute(url) == "feed", !(page.workID ?? "").isEmpty else { return false }
+                return true
+            }
+            guard feeds.count == 1, feeds[0].shortLinkID == parts[2] else { return nil }
+            return feeds[0]
+        }
+        return clientStatuses.first { page in
             guard page.usable, matchesTarget(target, href: page.href),
                   let actual = URLComponents(string: page.href) else { return false }
             if isMacBlankEntry(target) { return isMacBlankEntry(actual) && (page.workID ?? "").isEmpty }
@@ -710,7 +726,10 @@ if health?.hasMacEntry != true {
     guard isFront() else { fail(1, 2002, "WINDOW_NOT_FOUND", "微信未在前台，停止点击") }
     clickAt(CGPoint(x: winRect.origin.x + 150, y: winRect.origin.y + 125))
 
-    let deadline = min(launchDeadline, ProcessInfo.processInfo.systemUptime + 8)
+    // 手动打开时微信可能仍保留旧首页，第二次点击会把刚激活的首页切回后台。
+    // 允许原页面接入新服务，同时给目标导航留出时间。任务路径保持原补点和恢复条件。
+    let manual = sessionMarkers()?.isEmpty == true
+    let deadline = manual ? launchDeadline - 8 : min(launchDeadline, ProcessInfo.processInfo.systemUptime + 8)
     let retryTime = deadline - 4
     var retried = false
     while ProcessInfo.processInfo.systemUptime < deadline {
@@ -719,7 +738,7 @@ if health?.hasMacEntry != true {
         if health?.hasMacEntry == true {
             break
         }
-        if !retried, ProcessInfo.processInfo.systemUptime >= retryTime,
+        if !manual, !retried, ProcessInfo.processInfo.systemUptime >= retryTime,
            ProcessInfo.processInfo.systemUptime < deadline {
             if let retryRect = getMainWeChatWindowRect(pid: pid), isFront() {
                 retried = true

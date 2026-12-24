@@ -292,3 +292,27 @@ test('错误页原生接口无回调时只替换一次，迟到的拒绝不再�
     assert.equal(closeCalls, 0);
     assert.equal(f.replacements.length, 1);
 });
+
+test('Mac 常驻首页重连只使用服务声明的端口，重新可见时不等待备用端口', () => {
+    const calls:string[] = [], timers = new Map<number,()=>void>();
+    let timer = 0, visible = () => {};
+    class Socket {
+        static CONNECTING = 0;
+        readyState = 0;
+        constructor(url:string) { calls.push(url); }
+    }
+    const window:any = { __sph_mac_home_port:2026 };
+    const document = { hidden:true, addEventListener(key:string, fn:()=>void) { if(key==='visibilitychange') visible=fn; } };
+    vm.runInNewContext(source, { window, document, WebSocket:Socket,
+        localStorage:{getItem:()=> '8081'}, console:{log(){},error(){}},
+        setTimeout(fn:()=>void){timers.set(++timer,fn);return timer;}, clearTimeout(id:number){timers.delete(id);} });
+    const c=window.__wx_api_client;
+    c.setupVisibilityHandler();
+    c.connect();
+    c.ws.readyState=3;
+    c.ws.onerror();
+    assert.deepEqual(calls, ['ws://127.0.0.1:2026/ws/api']);
+    document.hidden=false; visible(); visible();
+    assert.deepEqual(calls, Array(2).fill('ws://127.0.0.1:2026/ws/api'));
+    assert.equal(timers.size,1);
+});

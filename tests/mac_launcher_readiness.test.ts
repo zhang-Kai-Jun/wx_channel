@@ -103,6 +103,17 @@ precondition(health([existing]).readyTarget(blank) == nil)
 precondition(health([page(["href":"https://channels.weixin.qq.com/web/pages/feed?oid=new"])]).readyTarget(target) == nil)
 precondition(health([page(["work_id":"old-work", "href":"https://channels.weixin.qq.com/web/pages/feed?oid=old"])]).readyTarget(target) == nil)
 precondition(health([page(["visible":false]), existing]).readyTarget(target)?.workID == "new-work")
+let share = URLComponents(string:"https://weixin.qq.com/sph/Example1?from=share")!
+let feedPath = "/a/finder/app/pages/lite/feed"
+let feedData: [String:Any] = ["href":"https://liteapp.weixin.qq.com"+feedPath+"?eid=dynamic&context_id=one", "page_path":feedPath, "work_id":"correct", "short_link_id":"Example1"]
+func shared(_ overrides:[String:Any]) -> HealthStatus.Page {
+  page(feedData.merging(overrides) { _,new in new })
+}
+precondition(health([backgroundHome,shared([:])]).readyTarget(share)?.workID == "correct")
+for overrides: [String:Any] in [["visible":false],["work_id":""],["short_link_id":"Example2"],["short_link_id":""],["api_ready":false],["page_instance_id":""],["href":"https://example.com"+feedPath],["href":share.string!],["href":"https://channels.weixin.qq.com/finder-preview/pages/sph?id=Example1"]] {
+    precondition(health([shared(overrides)]).readyTarget(share) == nil)
+}
+precondition(health([page(["href":share.string!])]).readyTarget(share) == nil)
 print("Swift readiness assertions passed")
 `;
     const dir = mkdtempSync(join(tmpdir(), 'sph-swift-readiness-'));

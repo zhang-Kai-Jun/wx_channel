@@ -178,6 +178,15 @@ window.__wx_api_client = {
     this.connectToken += 1;
     var token = this.connectToken;
 
+    // Mac 常驻首页在服务重启后可能一直停在旧端口探测中。只回连创建该页的本机服务端口。
+    var homePort = window.__sph_mac_home_port;
+    if (Number.isInteger(homePort) && homePort > 0 && homePort <= 65535) {
+      this.homeAttempts = (this.homeAttempts || 0) + 1;
+      if (!this.homeSince) this.homeSince = Date.now();
+      this.tryConnect([homePort], 0, token);
+      return;
+    }
+
     // 检测代理端口
     // 方法1: 尝试从 /__wx_channels_api 端点获取端口信息
     // 方法2: 使用默认端口 2026
@@ -269,6 +278,13 @@ window.__wx_api_client = {
         // 启动心跳
         self.startHeartbeat();
         self.sendClientState();
+        if (self.homeAttempts) {
+          if (window.__sph_perf_log) window.__sph_perf_log('home_ws_ready', {
+            attempts: self.homeAttempts, elapsed_ms: Date.now() - self.homeSince, port: wsPort
+          });
+          self.homeAttempts = 0;
+          self.homeSince = 0;
+        }
       };
 
       ws.onmessage = function (event) {
@@ -1872,6 +1888,10 @@ window.__wx_api_client = {
     };
     var syncTarget = function() {
       var target = self.getPlaybackTarget();
+      // 详情的 DOM 身份常晚于 API 就绪。复用现有观察器，不等下一次 30 秒心跳。
+      if (window.__sph_mac_feed && target.workId && (!current || current.target.workId !== target.workId)) {
+        self.sendClientState();
+      }
       if (!current || !self.samePlaybackTarget(current.target, target)) {
         self.pauseEpoch = (self.pauseEpoch || 0) + 1;
         if (retryTimer !== null) clearTimeout(retryTimer);

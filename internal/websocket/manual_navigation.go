@@ -20,6 +20,7 @@ func (h *Hub) CallMacOpenLink(url string, timeout time.Duration) (json.RawMessag
 	if err != nil {
 		return nil, err
 	}
+	h.beginMacShare(url)
 	return h.callAPIOnClient(client, domActionKey, DOMActionBody{
 		Action: "open_mac_link", Target: "page", URL: url, PageInstanceID: client.Status().PageInstanceID,
 	}, timeout)

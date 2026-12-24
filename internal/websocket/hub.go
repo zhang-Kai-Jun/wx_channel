@@ -24,7 +24,8 @@ type Hub struct {
 	mu         sync.RWMutex
 	lastClient *Client // 最后注册的客户端
 
-	clientSequence uint64 // 由 mu 保护，记录真实注册顺序，不能用请求负载或心跳排序
+	macShare       macShare // 由 mu 保护
+	clientSequence uint64   // 由 mu 保护，记录真实注册顺序，不能用请求负载或心跳排序
 
 	// 任务页面绑定（页面路径 → 已确认的目标客户端），由 mu 保护；新导航开始时清除
 	pageBindings map[string]pageBinding
@@ -278,6 +279,9 @@ func (h *Hub) ClientStatuses() []ClientStatus {
 	for client := range h.clients {
 		status := client.Status()
 		status.RegisteredSeq = client.registeredSequence
+		if m := h.macShare; m.work != "" && status.RegisteredSeq == m.previewSeq+1 && status.WorkID == m.work && status.PageInstanceID == m.instance {
+			status.ShortLinkID = m.id
+		}
 		statuses = append(statuses, status)
 	}
 	return statuses
@@ -709,6 +713,7 @@ func keepMacHomeBridge(client *Client) bool {
 func (h *Hub) ResetSession() {
 	// 1. 关闭任务页面连接（异步，Client.Close() 触发 unregister）
 	h.mu.Lock()
+	h.macShare = macShare{}
 	clients := make([]*Client, 0, len(h.clients))
 	for client := range h.clients {
 		if keepMacHomeBridge(client) {

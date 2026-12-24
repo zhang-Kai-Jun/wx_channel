@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -169,4 +170,108 @@ func TestSelectivePACRoutesOnlyVideoHosts(t *testing.T) {
 	out, err := exec.Command("node", "-e", direct).CombinedOutput()
 	require.NoError(t, err, "%s", out)
 	require.Equal(t, "DIRECT", string(out))
+}
+
+func macTestSettings() *testNetworkSetup {
+	n := newTestNetworkSetup()
+	p := n.proxies["socksfirewallproxy"]
+	p.Authenticated = false
+	n.proxies["socksfirewallproxy"] = p
+	return n
+}
+
+func TestRestoreStaticBeforeRemovingPAC(t *testing.T) {
+	n := macTestSettings()
+	restore, err := enableSelectiveProxy(testProxyTarget, n.run)
+	require.NoError(t, err)
+	n.fail = func(args []string) error {
+		if args[0] == "-setautoproxystate" && args[2] == "off" {
+			require.True(t, n.proxies["webproxy"].Enabled)
+			require.True(t, n.proxies["socksfirewallproxy"].Enabled)
+		}
+		return nil
+	}
+	require.NoError(t, restore())
+}
+
+func TestRestoreVerifiesWritesAndRetries(t *testing.T) {
+	for _, bad := range []string{"-setwebproxystate", "-setautoproxystate", "-setproxybypassdomains"} {
+		t.Run(bad, func(t *testing.T) {
+			n := macTestSettings()
+			armed := false
+			run := func(args ...string) (string, error) {
+				if armed && args[0] == bad {
+					return "", nil
+				}
+				return n.run(args...)
+			}
+			restore, err := enableSelectiveProxy(testProxyTarget, run)
+			require.NoError(t, err)
+			armed = true
+			require.Error(t, restore())
+			armed = false
+			require.NoError(t, restore())
+			require.False(t, n.autoEnabled)
+			require.Equal(t, macTestSettings().proxies, n.proxies)
+			require.Empty(t, n.bypass)
+		})
+	}
+}
+
+func TestRestorePreservesUserChanges(t *testing.T) {
+	n := macTestSettings()
+	restore, err := enableSelectiveProxy(testProxyTarget, n.run)
+	require.NoError(t, err)
+	other := networkProxyInfo{Enabled: true, Server: "new.example", Port: "8765"}
+	n.proxies["webproxy"] = other
+	n.bypass = []string{"new.example"}
+	require.NoError(t, restore())
+	require.Equal(t, other, n.proxies["webproxy"])
+	require.Equal(t, []string{"new.example"}, n.bypass)
+	require.True(t, n.proxies["socksfirewallproxy"].Enabled)
+}
+
+func TestRestoreResumesAfterPACURLWrite(t *testing.T) {
+	n := macTestSettings()
+	n.autoURL = "http://saved.example/disabled.pac"
+	original := n.autoURL
+	restore, err := enableSelectiveProxy(testProxyTarget, n.run)
+	require.NoError(t, err)
+	failed := false
+	n.fail = func(a []string) error {
+		if a[0] == "-setautoproxystate" && !failed {
+			failed = true
+			return errors.New("interrupted")
+		}
+		return nil
+	}
+	require.NoError(t, restore())
+	require.True(t, failed)
+	require.Equal(t, original, n.autoURL)
+	require.False(t, n.autoEnabled)
+}
+
+func TestGuardIdentityBeforeChangingProxy(t *testing.T) {
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, os.Chdir(dir))
+	defer os.Chdir(wd)
+	n := macTestSettings()
+	n.autoURL = "http://saved.example/disabled.pac"
+	t.Setenv("WORKER3_VIDEO_PROXY_DEVICE", "another device")
+	_, err = enableSelectiveProxy(testProxyTarget, n.run)
+	require.Error(t, err)
+	require.False(t, n.autoEnabled)
+	t.Setenv("WORKER3_VIDEO_PROXY_DEVICE", testProxyTarget.Device)
+	restore, err := enableSelectiveProxy(testProxyTarget, n.run)
+	require.NoError(t, err)
+	installed := n.autoURL
+	record, err := os.ReadFile(".worker3-video-proxy-pac")
+	require.NoError(t, err)
+	require.Equal(t, installed, string(record))
+	require.NoError(t, restore())
+	record, err = os.ReadFile(".worker3-video-proxy-pac")
+	require.NoError(t, err)
+	require.Equal(t, installed+"\nrestoring", string(record))
 }

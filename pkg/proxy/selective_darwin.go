@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,12 @@ type autoProxyInfo struct {
 }
 
 func networksetup(args ...string) (string, error) {
-	out, err := exec.Command("/usr/sbin/networksetup", args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/networksetup", args...).CombinedOutput()
+	if err == nil && strings.Contains(string(out), "** Error") {
+		return "", fmt.Errorf("networksetup %s 未成功", args[0])
+	}
 	if err != nil {
 		return "", fmt.Errorf("networksetup %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
 	}
@@ -37,6 +43,9 @@ func readAutoProxy(run networkSetup, device string) (autoProxyInfo, error) {
 	enabled, url := fieldValue(text, "Enabled"), fieldValue(text, "URL")
 	if enabled != "Yes" && enabled != "No" {
 		return autoProxyInfo{}, fmt.Errorf("无法读取自动代理状态")
+	}
+	if url == "(null)" {
+		url = ""
 	}
 	if enabled == "Yes" && url == "" {
 		return autoProxyInfo{}, fmt.Errorf("自动代理已启用但缺少地址")
@@ -219,44 +228,80 @@ func enableSelectiveProxy(target ProxySettings, run networkSetup) (func() error,
 	}), ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = server.Serve(listener) }()
 	url := "http://" + listener.Addr().String() + "/worker3-video.pac"
+	// 仅宿主监护模式记录本次 PAC 身份。写盘失败时尚未接管系统代理。
+	expected := os.Getenv("WORKER3_VIDEO_PROXY_DEVICE")
+	if expected != "" {
+		if expected != device {
+			_ = listener.Close()
+			return nil, fmt.Errorf("网络服务已切换，请重新启动视频号")
+		}
+		if err := recordPAC(url, os.O_CREATE|os.O_EXCL); err != nil {
+			_ = listener.Close()
+			return nil, err
+		}
+	}
+	// 写回原 URL 和开关是两条系统命令。第二条失败时，重试仍要识别第一条的结果。
+	resuming := false
 	rollback := func() error {
-		var result error
-		currentBypass, bypassErr := readBypassDomains(run, device)
-		result = errors.Join(result, bypassErr)
-		if bypassErr == nil && !slices.Equal(installedBypass, bypass) && slices.Equal(currentBypass, installedBypass) {
-			result = errors.Join(result, setBypassDomains(run, device, bypass))
+		current, err := readAutoProxy(run, device)
+		if err != nil {
+			return err
 		}
-		currentAuto, e := readAutoProxy(run, device)
-		result = errors.Join(result, e)
-		ownedAuto := e == nil && currentAuto.url == url
-		if ownedAuto {
-			if auto.url != "" {
-				_, e := run("-setautoproxyurl", device, auto.url)
-				result = errors.Join(result, e)
+		// 用户换了 PAC 后不再操作其代理。保留当前地址但已关开关时仍可补偿。
+		if current.url != url {
+			if resuming && current.url == auto.url && current.enabled != auto.enabled {
+				return restoreAutoState(run, device, auto)
 			}
-			state := "off"
-			if auto.enabled {
-				state = "on"
-			}
-			_, e := run("-setautoproxystate", device, state)
-			result = errors.Join(result, e)
+			return nil
 		}
+		var failed error
 		for _, name := range []string{"webproxy", "securewebproxy", "socksfirewallproxy"} {
 			p := old[name]
-			current, readErr := readNetworkProxy(run, name, device)
-			result = errors.Join(result, readErr)
-			if readErr != nil || !ownedAuto || current.Enabled || current.Server != p.Server || current.Port != p.Port {
+			now, e := readNetworkProxy(run, name, device)
+			if e != nil {
+				failed = errors.Join(failed, e)
 				continue
 			}
-			if p.Enabled {
-				_, e := run("-set"+name, device, p.Server, p.Port)
-				result = errors.Join(result, e)
-			} else {
-				_, e := run("-set"+name+"state", device, "off")
-				result = errors.Join(result, e)
+			if !p.Enabled || now.Enabled || now.Server != p.Server || now.Port != p.Port || now.Authenticated != p.Authenticated {
+				continue
+			}
+			if _, e = run("-set"+name+"state", device, "on"); e == nil {
+				now, e = readNetworkProxy(run, name, device)
+				if e == nil && now != p {
+					e = fmt.Errorf("%s 还原复检失败", name)
+				}
+			}
+			failed = errors.Join(failed, e)
+		}
+		now, e := readBypassDomains(run, device)
+		if e == nil && !slices.Equal(installedBypass, bypass) && slices.Equal(now, installedBypass) {
+			if e = setBypassDomains(run, device, bypass); e == nil {
+				now, e = readBypassDomains(run, device)
+				if e == nil && !slices.Equal(now, bypass) {
+					e = fmt.Errorf("代理例外列表还原复检失败")
+				}
 			}
 		}
-		return result
+		if e = errors.Join(failed, e); e != nil {
+			return e
+		}
+		// 最后才切走 PAC。再次核对归属，不能覆盖恢复期间用户切换的 PAC。
+		current, err = readAutoProxy(run, device)
+		if err != nil || current.url != url {
+			return err
+		}
+		if auto.url != "" {
+			if !resuming && expected != "" {
+				if err = recordPAC("\nrestoring", os.O_APPEND); err != nil {
+					return err
+				}
+			}
+			resuming = true
+			if _, err = run("-setautoproxyurl", device, auto.url); err != nil {
+				return err
+			}
+		}
+		return restoreAutoState(run, device, auto)
 	}
 	if _, err = run("-setautoproxyurl", device, url); err == nil {
 		_, err = run("-setautoproxystate", device, "on")
@@ -274,9 +319,50 @@ func enableSelectiveProxy(target ProxySettings, run networkSetup) (func() error,
 		}
 	}
 	if err != nil {
-		_ = rollback()
+		err = errors.Join(err, rollback())
 		_ = listener.Close()
 		return nil, err
 	}
-	return func() error { defer listener.Close(); return rollback() }, nil
+	return func() error {
+		defer listener.Close()
+		// 短暂故障期间保持 PAC 可访问，耗尽后由独立监护进程继续。
+		var last error
+		for _, delay := range []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond} {
+			time.Sleep(delay)
+			if last = rollback(); last == nil {
+				return nil
+			}
+		}
+		return last
+	}, nil
+}
+
+// 由宿主持有跨进程锁并清除记录，独立启动不写入任何文件。
+func recordPAC(value string, flags int) error {
+	f, err := os.OpenFile(".worker3-video-proxy-pac", os.O_WRONLY|flags, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.WriteString(value); err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+func restoreAutoState(run networkSetup, device string, auto autoProxyInfo) error {
+	state := "off"
+	if auto.enabled {
+		state = "on"
+	}
+	if _, err := run("-setautoproxystate", device, state); err != nil {
+		return err
+	}
+	actual, err := readAutoProxy(run, device)
+	if err != nil {
+		return err
+	}
+	if actual.enabled != auto.enabled || (auto.url != "" && actual.url != auto.url) {
+		return fmt.Errorf("自动代理还原复检失败")
+	}
+	return nil
 }

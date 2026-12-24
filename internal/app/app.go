@@ -279,7 +279,10 @@ func (app *App) Run() (runErr error) {
 		}
 		defer func() {
 			if err := restore(); err != nil {
+				utils.Warn("macOS 代理还原未通过复检，保留恢复记录")
 				runErr = errors.Join(runErr, fmt.Errorf("还原 macOS 系统代理失败: %w", err))
+			} else {
+				utils.Info("macOS 代理清理完成，已保留外部变更")
 			}
 		}()
 		utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)

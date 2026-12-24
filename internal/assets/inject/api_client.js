@@ -814,10 +814,25 @@ window.__wx_api_client = {
     }
     window.addEventListener('pagehide', onPageHide);
     this.sendClientState();
-    this.sendResponse(id, { success: true, accepted: true, message: '正在关闭当前页面，等待退出确认' });
-    attempt.timer = setTimeout(function () {
-      restore('原生关页未确认，恢复当前页面');
-    }, 1500);
+    // 微信错误页可能拒绝 closeWindow 且忽略 window.close。只替换该错误文档，
+    // 不用后退或新开窗口。入口若重新接入，由现有逐页清理流程继续处理。
+    var isErrorPage = !attempt.work && /^https:\/\/channels\.weixin\.qq\.com\/web\/pages\/error\/?(?:[?#]|$)/.test(attempt.href);
+    this.sendResponse(id, { success: true, accepted: true, errorFallback: isErrorPage, message: '正在关闭当前页面，等待退出确认' });
+    function notConfirmed() { restore('原生关页未确认，恢复当前页面'); }
+    function leaveErrorPage() {
+      if (!current()) { restore('关页期间页面身份已变化'); return; }
+      clearTimeout(attempt.timer);
+      attempt.replacing = true;
+      // 只认 pagehide，替换被取消时仍须恢复原页。留出服务端 3.2 秒的重连观察期。
+      attempt.timer = setTimeout(notConfirmed, 1000);
+      try {
+        log('mac_close_error_replace');
+        window.location.replace('https://channels.weixin.qq.com/web/pages/feed?skipLiteApp=1');
+      } catch (_) {
+        restore('错误页无法退出');
+      }
+    }
+    attempt.timer = isErrorPage ? setTimeout(leaveErrorPage, 500) : setTimeout(notConfirmed, 1500);
     var paths = [
       function (reply) {
         if (!window.lite || !window.lite.jsapi || typeof window.lite.jsapi.invoke !== 'function') return false;
@@ -831,10 +846,14 @@ window.__wx_api_client = {
     ];
     function invoke(index) {
       if (!current()) { restore('关页期间页面身份已变化'); return; }
-      if (index >= paths.length) { restore('所有正常关页接口均不可用'); return; }
+      if (index >= paths.length) {
+        if (isErrorPage) leaveErrorPage();
+        else restore('所有正常关页接口均不可用');
+        return;
+      }
       var advanced = false;
       function next(reason) {
-        if (advanced || !current()) return;
+        if (advanced || attempt.replacing || !current()) return;
         advanced = true;
         log('mac_close_path_failed', reason);
         invoke(index + 1);

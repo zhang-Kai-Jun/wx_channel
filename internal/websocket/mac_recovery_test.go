@@ -3,9 +3,11 @@ package websocket
 import (
 	"errors"
 	"fmt"
-	"github.com/coder/websocket"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
+	json "github.com/json-iterator/go"
 )
 
 func TestMacEntryIgnoresHiddenStaleProfilesAndRealWorks(t *testing.T) {
@@ -162,6 +164,93 @@ func TestMacCloseEvidenceOnlyAcceptsPageHide(t *testing.T) {
 		c.recordMacPageClose(tc.err)
 		if c.macPageClosed != tc.expected {
 			t.Fatalf("wrong unload evidence for %v", tc.err)
+		}
+	}
+}
+
+func TestMacLegacyErrorRecoveryTargetsOriginalConnection(t *testing.T) {
+	h := NewHub(nil)
+	c := navigationClient(h, "/web/pages/error", 1, 0)
+	c.href = "https://channels.weixin.qq.com/web/pages/error"
+	home := navigationClient(h, "/a/finder/app/pages/lite/home", 2, 0)
+	h.clients[c], h.clients[home] = true, true
+	before := c.Status()
+	c.apiReady = false
+	done := make(chan error, 1)
+	go func() { done <- h.recoverLegacyMacError(c, before, time.Now().Add(time.Second)) }()
+	select {
+	case <-c.send:
+		t.Fatal("navigation before the failed native close restored readiness")
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.UpdateState(ClientStateBody{PageInstanceID: before.PageInstanceID, PagePath: before.PagePath, Href: before.Href, APIReady: true, Methods: before.Methods})
+	select {
+	case <-home.send:
+		t.Fatal("must not navigate the newer home bridge")
+	case data := <-c.send:
+		var msg WSMessage
+		var req APICallRequest
+		if err := json.Unmarshal(data, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(msg.Data, &req); err != nil {
+			t.Fatal(err)
+		}
+		body := req.Body.(map[string]any)
+		if body["action"] != "open_link" || body["url"] != "https://channels.weixin.qq.com/web/pages/feed?skipLiteApp=1" || body["page_instance_id"] != before.PageInstanceID {
+			t.Fatalf("unexpected fallback: %+v", body)
+		}
+		h.SubmitResponse(APICallResponse{ID: req.ID, Data: json.RawMessage(`{"success":true}`)})
+	case <-time.After(2 * time.Second):
+		t.Fatal("no recovery sent to original error page")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if c.macPageClosed {
+		t.Fatal("navigation acknowledgement is not evidence of pagehide")
+	}
+}
+
+func TestMacLegacyErrorRecoveryRejectsUnrelatedPages(t *testing.T) {
+	page := ClientStatus{PagePath: "/web/pages/error", PageInstanceID: "stuck", Href: "https://channels.weixin.qq.com/web/pages/error"}
+	if !isMacErrorPage(page) {
+		t.Fatal("missing official error page")
+	}
+	for _, change := range []func(*ClientStatus){
+		func(p *ClientStatus) { p.Href = "https://example.com/web/pages/error" },
+		func(p *ClientStatus) { p.Href = "http://channels.weixin.qq.com/web/pages/error" },
+		func(p *ClientStatus) { p.Href = "https://channels.weixin.qq.com/web/pages/profile" },
+		func(p *ClientStatus) { p.PagePath = "/web/pages/home" },
+		func(p *ClientStatus) { p.PageInstanceID = "" },
+		func(p *ClientStatus) { p.WorkID = "work" },
+		func(p *ClientStatus) { p.ActiveRequests = 1 },
+	} {
+		other := page
+		change(&other)
+		if isMacErrorPage(other) {
+			t.Fatalf("unsafe recovery candidate: %+v", other)
+		}
+	}
+}
+
+func TestMacLegacyErrorRecoveryStopsOnIdentityChangeOrDisconnect(t *testing.T) {
+	for _, change := range []func(*Client){
+		func(c *Client) { c.pageInstanceID = "new" },
+		func(c *Client) { c.href += "?changed" },
+		func(c *Client) { c.cancel() },
+		func(c *Client) { c.workID = "work" },
+		func(c *Client) { c.IncrementActiveRequests() },
+	} {
+		h := NewHub(nil)
+		c := navigationClient(h, "/web/pages/error", 1, 0)
+		c.href = "https://channels.weixin.qq.com/web/pages/error"
+		h.clients[c] = true
+		before := c.Status()
+		c.apiReady = false
+		change(c)
+		if err := h.recoverLegacyMacError(c, before, time.Now().Add(200*time.Millisecond)); err != nil || len(c.send) != 0 {
+			t.Fatalf("unexpected fallback: %v", err)
 		}
 	}
 }

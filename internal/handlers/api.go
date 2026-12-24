@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -707,6 +708,10 @@ func (h *APIHandler) HandleDOMActionHealth(Conn *SunnyNet.HttpConn) {
 		"clientPagePath":           clientPagePath,
 		"navigatingClientPagePath": navigatingClientPagePath,
 		"clientStatuses":           h.domActionHub.ClientStatuses(),
+	}
+	if h.targetOS() == "darwin" && runtime.GOARCH == "arm64" {
+		result["service_pid"] = os.Getpid()
+		result["client_generation"] = h.domActionHub.ClientGeneration()
 	}
 
 	resultJSON, _ := json.Marshal(result)

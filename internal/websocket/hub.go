@@ -230,6 +230,13 @@ func (h *Hub) ClientCount() int {
 	return len(h.clients)
 }
 
+// 两次健康检查之间短暂连入又退出的页面也要中断黑屏判定。清理任务不会重置此序号。
+func (h *Hub) ClientGeneration() uint64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.clientSequence
+}
+
 // ReadyClientCount 返回支持指定 API key 的就绪客户端数量
 func (h *Hub) ReadyClientCount(key string) int {
 	h.mu.RLock()

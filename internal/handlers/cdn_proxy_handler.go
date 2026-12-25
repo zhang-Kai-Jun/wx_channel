@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"wx_channel/internal/domainpolicy"
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 
 	"github.com/qtgolang/SunnyNet/SunnyNet"
 	"github.com/qtgolang/SunnyNet/src/netdiag"
@@ -122,7 +122,7 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 			outHeaders.Set("Cache-Control", "no-store")
 		}
 		if strictWebAPICache && !canCacheBody {
-			utils.Warn("[Web API] 模块未能注册 APILoaded，资源=%s；本次响应不缓存", path)
+			// utils.Warn("[Web API] 模块未能注册 APILoaded，资源=%s；本次响应不缓存", path)
 		}
 	}
 	if statusCode == http.StatusOK && staticResource && outHeaders.Get("Content-Type") == "" {

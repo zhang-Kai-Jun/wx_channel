@@ -8,9 +8,8 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
-	"time"
-
-	"wx_channel/internal/utils"
+	// "time"
+	// "wx_channel/internal/utils"
 )
 
 func cacheUser() (*user.User, error) {
@@ -33,17 +32,17 @@ func StartCacheCleanup(ctx context.Context) error {
 }
 
 func cleanupProfileCaches(ctx context.Context, profilesRoot string) error {
-	start := time.Now()
-	res, err := prepareBrowserCache(ctx, profilesRoot)
-	for _, backupDir := range res.backupDirs {
-		utils.Info("✓ 已移走微信视频号脚本缓存，备份：%s", backupDir)
-	}
+	// start := time.Now()
+	_, err := prepareBrowserCache(ctx, profilesRoot)
+	// for _, backupDir := range res.backupDirs {
+	// 	utils.Info("✓ 已移走微信视频号脚本缓存，备份：%s", backupDir)
+	// }
 	if err != nil {
 		return fmt.Errorf("微信视频号脚本缓存处理未完成: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	utils.Info("[LiteApp] 脚本缓存检查完成，匹配 %d 项，备份 %d 项，耗时 %s，保留微信浏览器", res.matched, len(res.backupDirs), time.Since(start).Round(time.Millisecond))
+	// utils.Info("[LiteApp] 脚本缓存检查完成，匹配 %d 项，备份 %d 项，耗时 %s，保留微信浏览器", res.matched, len(res.backupDirs), time.Since(start).Round(time.Millisecond))
 	return nil
 }

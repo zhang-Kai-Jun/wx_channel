@@ -39,7 +39,7 @@
           }),
         });
       } catch (error) {
-        console.warn("[wx_channel LiteApp status]", error);
+        // console.warn("[wx_channel LiteApp status]", error);
       }
     },
     capture() {
@@ -178,7 +178,7 @@
               try {
                 self.emit(eventKey, extract(result));
               } catch (err) {
-                console.warn("[wx_channel LiteApp emit]", name, err);
+                // console.warn("[wx_channel LiteApp emit]", name, err);
               }
               return result;
             },
@@ -346,7 +346,7 @@
         await this.report("ready");
       } catch (error) {
         this.error = String(error?.message || error).slice(0, 300);
-        console.warn("[wx_channel LiteApp rewrite]", error);
+        // console.warn("[wx_channel LiteApp rewrite]", error);
         await this.report("failed");
       }
     },

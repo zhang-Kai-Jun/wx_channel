@@ -57,7 +57,7 @@ test('Mac 原生关页静默失效时，超时恢复旧页，不能永久退休'
     assert.equal(f.client.macClosePending, null);
     assert.equal(f.client.macRetired, false);
     assert.equal(f.states.at(-1).apiReady, true);
-    assert.ok(f.logs.some(log => log.event === 'mac_close_not_confirmed'));
+    assert.equal(f.logs.length, 0);
     assert.equal(f.responses[0].accepted, true);
 });
 
@@ -125,12 +125,18 @@ test('重复关闭不会重复调用原生接口', () => {
     assert.equal(calls, 1); assert.equal(f.responses.at(-1).success, false);
 });
 
-test('Mac 开窗明确失败时只兜底一次，并记录失败信息', () => {
+test('Mac 开窗明确失败时只兜底一次，不输出调试日志', () => {
     const f = fixture();
+    let href = f.window.location.href, navigations = 0;
+    Object.defineProperty(f.window.location, 'href', {
+        get() { return href; },
+        set(value) { href = value; navigations++; },
+    });
     f.window.WeixinJSBridge = { invoke(_name: string, _args: any, reply: any) { reply({ err_msg: 'open:fail' }); reply({ err_msg: 'open:fail' }); } };
     f.client.openMacLink('open', { url: 'https://channels.weixin.qq.com/web/pages/feed?skipLiteApp=1' }); f.advance(100);
     assert.equal(f.window.location.href, 'https://channels.weixin.qq.com/web/pages/feed?skipLiteApp=1');
-    assert.equal(f.logs.filter(log => log.event === 'mac_open_fallback').length, 1);
+    assert.equal(navigations, 1);
+    assert.equal(f.logs.length, 0);
 });
 
 test('后台 LiteApp 首页可以通过原生桥打开新窗口，不能作为作品页操作', () => {

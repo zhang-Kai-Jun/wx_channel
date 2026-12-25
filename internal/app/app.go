@@ -268,7 +268,7 @@ func (app *App) Run() (runErr error) {
 		app.Cfg.ProxyMode = "system"
 		serviceName, warnMsg := proxy.ProxyTargetDescriptionInMacOS("")
 		if warnMsg != "" {
-			utils.Warn("%s", warnMsg)
+			// utils.Warn("%s", warnMsg)
 		}
 		macProxySettings := proxy.ProxySettings{
 			Device:   serviceName,
@@ -281,13 +281,14 @@ func (app *App) Run() (runErr error) {
 		}
 		defer func() {
 			if err := restore(); err != nil {
-				utils.Warn("macOS 代理还原未通过复检，保留恢复记录")
+				// utils.Warn("macOS 代理还原未通过复检，保留恢复记录")
 				runErr = errors.Join(runErr, fmt.Errorf("还原 macOS 系统代理失败: %w", err))
-			} else {
-				utils.Info("macOS 代理清理完成，已保留外部变更")
 			}
+			// else {
+			// 	utils.Info("macOS 代理清理完成，已保留外部变更")
+			// }
 		}()
-		utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
+		// utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
 	}
 
 	// 2. 立即渲染界面面板 (不再受网络连接阻塞)
@@ -316,13 +317,12 @@ func (app *App) Run() (runErr error) {
 	}
 	if os_env == "darwin" {
 		app.APIHandler.MarkBrowserReady()
-		utils.Info("✓ 视频号浏览器初始化完成，可以打开链接")
+		// utils.Info("✓ 视频号浏览器初始化完成，可以打开链接")
 	}
 
 	// 启动 Windows 自动独立窗口监听
 	if os_env == "windows" {
 		winwindow.StartAutoPopout()
-		utils.Info("✓ 自动独立窗口监控已启动")
 	}
 
 	// 启动对标雷达服务（默认关闭，按配置启用）
@@ -333,12 +333,8 @@ func (app *App) Run() (runErr error) {
 		utils.Info("雷达服务未启用 (radar_enabled: false)")
 	}
 
-	// 4. 【异步】处理运行说明和连通性检查 (不阻塞主线程)
+	// 4. 【异步】执行连通性检查 (不阻塞主线程)
 	go func() {
-		for _, message := range pageCompatibilityInstructions(os_env) {
-			utils.Info("%s", message)
-		}
-
 		// 执行连通性自检
 		time.Sleep(1 * time.Second)
 		proxy_server := fmt.Sprintf("127.0.0.1:%v", app.Port)
@@ -353,7 +349,7 @@ func (app *App) Run() (runErr error) {
 		}
 
 		if _, err := client.Get("https://sunny.io/"); err != nil {
-			utils.Warn("💡 注意：代理自检未通过")
+			// utils.Warn("💡 注意：代理自检未通过")
 		} else {
 			utils.Info("✓ 证书与网络链路正常")
 		}
@@ -501,7 +497,7 @@ func (app *App) startWebSocketServer(wsPort int) {
 
 	utils.Info("🔌 WebSocket服务已启动，端口: %d", wsPort)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		utils.Warn("WebSocket服务启动失败: %v", err)
+		// utils.Warn("WebSocket服务启动失败: %v", err)
 	}
 }
 

@@ -751,13 +751,13 @@ if health?.hasMacEntry != true {
     if let loss, loss.canRecover(retried: retried, at: ProcessInfo.processInfo.systemUptime, target: targetURL),
        let old = initialAppEx, currentAppEx(parent: pid) == old, isFront(),
        let task = TaskRecovery.current(loss: loss) {
-        NSLog("[sph_search] 两次开窗后仍无页面，尝试恢复视频号首页")
+        // NSLog("[sph_search] 两次开窗后仍无页面，尝试恢复视频号首页")
         health = recoverMacHome(pid: pid, expectedPID: old.pid, resumeOnly: false,
                                 task: task, deadline: launchDeadline)
         guard task.stillOwned() else {
             fail(2, 3108, "RECOVERY_INTERRUPTED", "恢复后原任务已退出，取消导航")
         }
-        NSLog("[sph_search] 首页已恢复，继续原任务导航")
+        // NSLog("[sph_search] 首页已恢复，继续原任务导航")
     }
     #endif
 }

@@ -279,9 +279,9 @@ window.__wx_api_client = {
         self.startHeartbeat();
         self.sendClientState();
         if (self.homeAttempts) {
-          if (window.__sph_perf_log) window.__sph_perf_log('home_ws_ready', {
-            attempts: self.homeAttempts, elapsed_ms: Date.now() - self.homeSince, port: wsPort
-          });
+          // if (window.__sph_perf_log) window.__sph_perf_log('home_ws_ready', {
+          //   attempts: self.homeAttempts, elapsed_ms: Date.now() - self.homeSince, port: wsPort
+          // });
           self.homeAttempts = 0;
           self.homeSince = 0;
         }
@@ -766,7 +766,7 @@ window.__wx_api_client = {
       window.__wx_cached_cards = null;
       window.__wx_current_feed = null;
       function log(stage, detail) {
-        try { if (window.__sph_perf_log) window.__sph_perf_log(stage, { request_id: id, detail: detail || '' }); } catch (_) {}
+        // try { if (window.__sph_perf_log) window.__sph_perf_log(stage, { request_id: id, detail: detail || '' }); } catch (_) {}
       }
       var fellBack = false;
       function fallback(reason) {
@@ -787,7 +787,7 @@ window.__wx_api_client = {
           return;
         }
       } catch (e) {
-        log('mac_open_exception', String(e));
+        // log('mac_open_exception', String(e));
       }
       fallback('原生开窗接口不可用');
     }, 100);
@@ -803,7 +803,7 @@ window.__wx_api_client = {
     var attempt = { instance: this.commentPageInstance(), href: window.location.href, work: this.currentWorkId(), timer: null };
     this.macClosePending = attempt;
     function log(stage, detail) {
-      try { if (window.__sph_perf_log) window.__sph_perf_log(stage, { request_id: id, detail: detail || '' }); } catch (_) {}
+      // try { if (window.__sph_perf_log) window.__sph_perf_log(stage, { request_id: id, detail: detail || '' }); } catch (_) {}
     }
     function current() {
       return self.macClosePending === attempt && self.commentPageInstance() === attempt.instance &&

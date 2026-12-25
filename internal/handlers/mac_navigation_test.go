@@ -25,9 +25,12 @@ func TestMacNavigationDiagnosticsIsolation(t *testing.T) {
 	}
 	h.platform = "darwin"
 	after := h.buildInjectedScripts("/web/pages/s")
+	if !strings.Contains(after, "<script>"+string(body)+"</script>") {
+		t.Fatal("Mac API client was modified")
+	}
 	for _, event := range []string{"navigation_card_selected", "navigation_click_failed", "navigation_click_returned", "navigation_card_missing"} {
-		if !strings.Contains(after, event) {
-			t.Fatalf("missing Mac diagnostic %s", event)
+		if strings.Contains(after, event) {
+			t.Fatalf("unexpected Mac diagnostic %s", event)
 		}
 	}
 }

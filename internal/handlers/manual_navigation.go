@@ -50,7 +50,7 @@ func (h *APIHandler) handleMacCloseCurrent(conn *SunnyNet.HttpConn) {
 	}
 	result, err := h.domActionHub.CallMacCloseCurrent(5 * time.Second)
 	if err != nil {
-		utils.LogWarn("[MacCloseCurrent] 关闭当前页面失败: %v", err)
+		// utils.LogWarn("[MacCloseCurrent] 关闭当前页面失败: %v", err)
 		reject("视频号页面未就绪或关闭回执超时")
 		return
 	}

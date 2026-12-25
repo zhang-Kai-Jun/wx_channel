@@ -8,7 +8,7 @@ import (
 
 	"github.com/qtgolang/SunnyNet/SunnyNet"
 	public "github.com/qtgolang/SunnyNet/public"
-	"wx_channel/internal/utils"
+	// "wx_channel/internal/utils"
 )
 
 type replayErrorBody struct {
@@ -27,7 +27,7 @@ func (h *ScriptHandler) logMacPageError(conn *SunnyNet.HttpConn) {
 	conn.Request.Body = &replayErrorBody{Reader: io.MultiReader(bytes.NewReader(prefix), body), Closer: body}
 	var fields map[string]interface{}
 	if json.Unmarshal(prefix, &fields) != nil {
-		utils.LogFileInfo("[MacNavigation] page_error bytes_sampled=%d format=non_json_or_truncated", len(prefix))
+		// utils.LogFileInfo("[MacNavigation] page_error bytes_sampled=%d format=non_json_or_truncated", len(prefix))
 		return
 	}
 	// 不输出整包上报数据、页面链接或凭据，只保存用于定位的错误字段。
@@ -41,6 +41,6 @@ func (h *ScriptHandler) logMacPageError(conn *SunnyNet.HttpConn) {
 			safe[key] = value
 		}
 	}
-	encoded, _ := json.Marshal(safe)
-	utils.LogFileInfo("[MacNavigation] page_error %s", encoded)
+	// encoded, _ := json.Marshal(safe)
+	// utils.LogFileInfo("[MacNavigation] page_error %s", encoded)
 }

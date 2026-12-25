@@ -148,11 +148,6 @@ func tcpConnectRequest(id uint64, pConnInfo *NF_TCP_CONN_INFO) {
 	}
 
 	defer netdiag.Observe("win_connect", "", netdiag.Driver, time.Now(), 200*time.Millisecond, nil)
-	// 匹配 PID 不需要查询进程名，也不必为本地连接扫描整张 TCP 表。
-	_, remote := pConnInfo.RemoteAddress.GetIP()
-	if remote.IsLoopback() {
-		return
-	}
 	pid := pConnInfo.ProcessId.Get()
 	proxyLock.Lock()
 	allowed := HookProcess || proxyPid[pid]
@@ -169,6 +164,18 @@ func tcpConnectRequest(id uint64, pConnInfo *NF_TCP_CONN_INFO) {
 		return
 	}
 
+	// 回环连接仅放行本服务自身端口及微信内部 IPC；发往本地系统代理（如 127.0.0.1:7897）的流量必须继续重定向进 SunnyNet。
+	_, remote := pConnInfo.RemoteAddress.GetIP()
+	if remote.IsLoopback() {
+		remotePort := pConnInfo.RemoteAddress.GetPort()
+		if remotePort == ProcessPortInt {
+			return
+		}
+		if isOwnOrWeChatLoopback(remote, remotePort, pid) {
+			return
+		}
+	}
+
 	// 如果连接是 IPv6 的，则将连接的远程地址改为本地 IPv6 地址，并保存到代理列表中
 	if pConnInfo.RemoteAddress.IsIpv6() {
 		_, IP := pConnInfo.RemoteAddress.GetIP()
@@ -179,7 +186,7 @@ func tcpConnectRequest(id uint64, pConnInfo *NF_TCP_CONN_INFO) {
 			proxyLock.Lock()
 			proxy[pConnInfo.LocalAddress.GetPort()] = Process
 			proxyLock.Unlock()
-			pConnInfo.RemoteAddress.SetIP(false, net.IPv6loopback)
+			pConnInfo.RemoteAddress.SetIP(false, localIPv6())
 			pConnInfo.RemoteAddress.SetPort(ProcessPortInt)
 			return
 		}

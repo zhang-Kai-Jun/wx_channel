@@ -6,7 +6,7 @@ import (
 	"unsafe"
 )
 
-func TestPIDRulesOnlyCoverExternalTCP(t *testing.T) {
+func TestPIDRulesCoverExplicitPIDsIncludingLocalProxy(t *testing.T) {
 	// NF_RULE 是 DLL 按字节对齐的结构体，批量传递不能有额外填充。
 	if unsafe.Sizeof(NF_RULE{}) != 83 {
 		t.Fatalf("unexpected NF_RULE size: %d", unsafe.Sizeof(NF_RULE{}))
@@ -15,27 +15,28 @@ func TestPIDRulesOnlyCoverExternalTCP(t *testing.T) {
 		t.Fatal("cannot install wildcard or proxy PID rules")
 	}
 	rules := pidRules([]uint32{42, 43})
-	if len(rules) != 10 {
+	if len(rules) != 4 {
 		t.Fatal("unexpected rule count", len(rules))
 	}
 	for i := range rules {
 		r := &rules[i]
-		if r.ProcessId.Get() != uint32(42+i/5) || r.Protocol.Get() != IPPROTO_TCP || r.Direction != uint8(D_OUT) {
+		if r.ProcessId.Get() != uint32(42+i/2) || r.Protocol.Get() != IPPROTO_TCP || r.Direction != uint8(D_OUT) {
 			t.Fatal("unexpected capture scope", r)
 		}
+		if FILTERING_FLAG(r.FilteringFlag.Get()) != NF_INDICATE_CONNECT_REQUESTS {
+			t.Fatalf("rule %d flag=%d, want NF_INDICATE_CONNECT_REQUESTS", i, r.FilteringFlag.Get())
+		}
 	}
+	// 驱动层不对回环整段 NF_ALLOW，确保微信走本地系统代理（如 127.0.0.1:7897）仍可进入回调。
 	for _, tc := range []struct {
 		addr   string
 		family int16
-		want   FILTERING_FLAG
 	}{
-		{"127.0.0.1", AF_INET, NF_ALLOW},
-		{"127.42.0.3", AF_INET, NF_ALLOW},
-		{"::1", AF_INET6, NF_ALLOW},
-		{"::ffff:127.1.2.3", AF_INET6, NF_ALLOW},
-		{"192.0.2.3", AF_INET, NF_INDICATE_CONNECT_REQUESTS},
-		{"2001:db8::1", AF_INET6, NF_INDICATE_CONNECT_REQUESTS},
-		{"::ffff:192.0.2.3", AF_INET6, NF_INDICATE_CONNECT_REQUESTS},
+		{"127.0.0.1", AF_INET},
+		{"::1", AF_INET6},
+		{"::ffff:127.0.0.1", AF_INET6},
+		{"192.0.2.3", AF_INET},
+		{"2001:db8::1", AF_INET6},
 	} {
 		var addr IpAddress
 		addr.SetIP(tc.family == AF_INET, net.ParseIP(tc.addr))
@@ -56,8 +57,8 @@ func TestPIDRulesOnlyCoverExternalTCP(t *testing.T) {
 				break
 			}
 		}
-		if got != tc.want {
-			t.Errorf("%s: flag %d, want %d", tc.addr, got, tc.want)
+		if got != NF_INDICATE_CONNECT_REQUESTS {
+			t.Errorf("%s: flag %d, want NF_INDICATE_CONNECT_REQUESTS", tc.addr, got)
 		}
 	}
 }

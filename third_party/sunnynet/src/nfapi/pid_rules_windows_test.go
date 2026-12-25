@@ -1,0 +1,63 @@
+package NFapi
+
+import (
+	"net"
+	"testing"
+	"unsafe"
+)
+
+func TestPIDRulesOnlyCoverExternalTCP(t *testing.T) {
+	// NF_RULE 是 DLL 按字节对齐的结构体，批量传递不能有额外填充。
+	if unsafe.Sizeof(NF_RULE{}) != 83 {
+		t.Fatalf("unexpected NF_RULE size: %d", unsafe.Sizeof(NF_RULE{}))
+	}
+	if len(pidRules([]uint32{0, uint32(ExePid)})) != 0 {
+		t.Fatal("cannot install wildcard or proxy PID rules")
+	}
+	rules := pidRules([]uint32{42, 43})
+	if len(rules) != 10 {
+		t.Fatal("unexpected rule count", len(rules))
+	}
+	for i := range rules {
+		r := &rules[i]
+		if r.ProcessId.Get() != uint32(42+i/5) || r.Protocol.Get() != IPPROTO_TCP || r.Direction != uint8(D_OUT) {
+			t.Fatal("unexpected capture scope", r)
+		}
+	}
+	for _, tc := range []struct {
+		addr   string
+		family int16
+		want   FILTERING_FLAG
+	}{
+		{"127.0.0.1", AF_INET, NF_ALLOW},
+		{"127.42.0.3", AF_INET, NF_ALLOW},
+		{"::1", AF_INET6, NF_ALLOW},
+		{"::ffff:127.1.2.3", AF_INET6, NF_ALLOW},
+		{"192.0.2.3", AF_INET, NF_INDICATE_CONNECT_REQUESTS},
+		{"2001:db8::1", AF_INET6, NF_INDICATE_CONNECT_REQUESTS},
+		{"::ffff:192.0.2.3", AF_INET6, NF_INDICATE_CONNECT_REQUESTS},
+	} {
+		var addr IpAddress
+		addr.SetIP(tc.family == AF_INET, net.ParseIP(tc.addr))
+		var got FILTERING_FLAG = NF_BLOCK
+		for _, rule := range rules {
+			if rule.IpFamily.Get() != tc.family {
+				continue
+			}
+			match := true
+			for i, b := range addr {
+				if b&rule.RemoteIpAddressMask[i] != rule.RemoteIpAddress[i] {
+					match = false
+					break
+				}
+			}
+			if match {
+				got = FILTERING_FLAG(rule.FilteringFlag.Get())
+				break
+			}
+		}
+		if got != tc.want {
+			t.Errorf("%s: flag %d, want %d", tc.addr, got, tc.want)
+		}
+	}
+}

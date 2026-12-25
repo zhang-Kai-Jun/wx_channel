@@ -7,8 +7,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/qtgolang/SunnyNet/SunnyNet"
 )
 
 type recordingDriver struct {
@@ -16,13 +14,12 @@ type recordingDriver struct {
 	events chan string
 }
 
-func (d *recordingDriver) StartProcess() bool { return d.ready }
-func (d *recordingDriver) ProcessAddPid(pid int) *SunnyNet.Sunny {
-	d.events <- fmt.Sprintf("add:%d", pid)
-	return nil
-}
-func (d *recordingDriver) ProcessDelPid(pid int) *SunnyNet.Sunny {
-	d.events <- fmt.Sprintf("del:%d", pid)
+func (d *recordingDriver) StartPIDProxy() bool { return d.ready }
+func (d *recordingDriver) SetProxyPIDs(pids []uint32) error {
+	d.events <- fmt.Sprintf("set:%v", pids)
+	if !d.ready {
+		return errors.New("driver unavailable")
+	}
 	return nil
 }
 
@@ -34,7 +31,7 @@ func TestReconcileReleasesPIDBeforeProcessHandle(t *testing.T) {
 	other := processInfo{pid: 2, name: "WeChatAppEx.exe", image: `C:\QQMusic\WeChatAppEx.exe`, created: 2,
 		release: func() { driver.events <- "close:2" }}
 	reconcile(driver, active, []processInfo{main, other}, "")
-	if got := []string{<-driver.events, <-driver.events}; !reflect.DeepEqual(got, []string{"add:1", "close:2"}) {
+	if got := []string{<-driver.events, <-driver.events}; !reflect.DeepEqual(got, []string{"set:[1]", "close:2"}) {
 		t.Fatal(got)
 	}
 	duplicate := main
@@ -44,7 +41,7 @@ func TestReconcileReleasesPIDBeforeProcessHandle(t *testing.T) {
 		t.Fatal(got)
 	}
 	reconcile(driver, active, nil, "")
-	if got := []string{<-driver.events, <-driver.events}; !reflect.DeepEqual(got, []string{"del:1", "close:1"}) {
+	if got := []string{<-driver.events, <-driver.events}; !reflect.DeepEqual(got, []string{"set:[]", "close:1"}) {
 		t.Fatal(got)
 	}
 	if len(active) != 0 || len(driver.events) != 0 {
@@ -71,7 +68,7 @@ func TestMonitorDiscoversNewProcessesAndStops(t *testing.T) {
 	mu.Unlock()
 	select {
 	case event := <-driver.events:
-		if event != "add:12" {
+		if event != "set:[12]" {
 			t.Fatal(event)
 		}
 	case <-time.After(3 * time.Second):
@@ -79,7 +76,7 @@ func TestMonitorDiscoversNewProcessesAndStops(t *testing.T) {
 	}
 	stop()
 	stop()
-	if event := <-driver.events; event != "del:12" || len(driver.events) != 0 {
+	if event := <-driver.events; event != "set:[]" || len(driver.events) != 0 {
 		t.Fatal("cleanup did not remove only the registered PID")
 	}
 }
@@ -95,5 +92,19 @@ func TestStartupFailureDoesNotRegisterProcesses(t *testing.T) {
 	}
 	if stop, err := start(driver, func() ([]processInfo, error) { return nil, errors.New("snapshot failure") }, ""); err == nil || stop != nil {
 		t.Fatal("snapshot failure ignored")
+	}
+}
+
+func TestFailedUpdateKeepsPreviousProcessHandle(t *testing.T) {
+	driver := &recordingDriver{events: make(chan string, 4)}
+	oldClosed, newClosed := false, false
+	active := map[uint32]processInfo{1: {pid: 1, created: 1, release: func() { oldClosed = true }}}
+	next := processInfo{pid: 2, name: "Weixin.exe", image: `C:\Tencent\Weixin\Weixin.exe`, created: 2, release: func() { newClosed = true }}
+	if err := reconcile(driver, active, []processInfo{next}, ""); err == nil || oldClosed || !newClosed || len(active) != 1 || active[1].pid != 1 {
+		t.Fatal("failed update changed active handles")
+	}
+	driver.ready = true
+	if err := reconcile(driver, active, nil, ""); err != nil || !oldClosed || len(active) != 0 {
+		t.Fatal("retry did not release previous process")
 	}
 }

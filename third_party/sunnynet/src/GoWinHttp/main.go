@@ -32,10 +32,13 @@ package GoWinHttp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"io/ioutil"
 	"mime/multipart"
 	"net"
@@ -46,7 +49,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
+
+	"github.com/qtgolang/SunnyNet/src/netdiag"
 )
 
 var dnsLock sync.Mutex
@@ -57,6 +61,7 @@ type IpValue struct {
 	Time  time.Time
 }
 type WinHttp struct {
+	Trace             *netdiag.Trace
 	request           *http.Request
 	Response          *http.Response
 	Proxy             *Proxy
@@ -195,6 +200,7 @@ var WinPool = func() *Pool {
 }()
 
 type Pool struct {
+	next int
 	MAP  map[string]map[int]*PoolInfo
 	Lock sync.Mutex
 }
@@ -205,43 +211,42 @@ func init() {
 func (l *Pool) Release() {
 	for {
 		time.Sleep(5 * time.Second)
+		var expired []*PoolInfo
 		l.Lock.Lock()
-		for k, v := range l.MAP {
-			for kk, vv := range v {
-				if time.Now().Sub(vv.Time) > 5*time.Second {
-					if vv != nil {
-						vv.clearHeads()
-						if vv.Conn != nil {
-							_ = vv.Conn.Close()
-						}
-						vv.Conn = nil
-						vv.Bw = nil
-						vv = nil
-					}
-					delete(v, kk)
-					if len(v) == 0 {
-						delete(l.MAP, k)
-					}
-
+		for name, entries := range l.MAP {
+			for key, entry := range entries {
+				if time.Since(entry.Time) > 5*time.Second {
+					expired = append(expired, entry)
+					delete(entries, key)
 				}
+			}
+			if len(entries) == 0 {
+				delete(l.MAP, name)
 			}
 		}
 		l.Lock.Unlock()
+		// 关闭 TLS 连接可能等待底层网络，不持锁执行。
+		for _, entry := range expired {
+			if entry.Conn != nil {
+				_ = entry.Conn.Close()
+			}
+		}
 	}
 }
 
 func (l *Pool) Put(Name string, value *PoolInfo) {
-	if value.prohibit {
+	if value == nil || value.prohibit {
 		return
 	}
-	if value != nil {
-		l.Lock.Lock()
-		if l.MAP[Name] == nil {
-			l.MAP[Name] = make(map[int]*PoolInfo)
-		}
-		l.MAP[Name][int(uintptr(unsafe.Pointer(&value)))] = value
-		l.Lock.Unlock()
+	l.Lock.Lock()
+	defer l.Lock.Unlock()
+	if l.MAP[Name] == nil {
+		l.MAP[Name] = make(map[int]*PoolInfo)
 	}
+	// 局部变量地址可被重复使用，不能作为并发空闲连接的唯一标识。
+	l.next++
+	value.Time = time.Now()
+	l.MAP[Name][l.next] = value
 }
 func (l *Pool) GET(Name string) *PoolInfo {
 	l.Lock.Lock()
@@ -273,6 +278,11 @@ ConnectS5 将已经连接到的S5的TCP连接进行发送S5必要的协议信息
 	认证通过返回 True 若S5账号或密码错返回 False
 */
 func ConnectS5(c *net.Conn, Proxy *Proxy, Host string, PortNum uint16) bool {
+	return ConnectS5WithError(c, Proxy, Host, PortNum) == nil
+}
+
+// ConnectS5WithError 保留握手的底层错误，区分超时、断连和代理拒绝。
+func ConnectS5WithError(c *net.Conn, Proxy *Proxy, Host string, PortNum uint16) error {
 	var bm bytes.Buffer
 	var bs = make([]byte, 128)
 	if Proxy.User != "" {
@@ -280,16 +290,15 @@ func ConnectS5(c *net.Conn, Proxy *Proxy, Host string, PortNum uint16) bool {
 	} else {
 		_, _ = (*c).Write([]byte{5, 1, 0})
 	}
-	i, _ := (*c).Read(bs)
-	if i < 2 {
-		return false
+	if _, err := io.ReadFull(*c, bs[:2]); err != nil {
+		return err
 	}
 	if bs[1] == 0 {
 		//无需验证
 	} else if bs[1] == 2 {
 		//需要账号密码验证
 		if Proxy.User == "" {
-			return false
+			return errors.New("SOCKS5 negotiation failed")
 		}
 		bm.WriteByte(1)
 		bm.WriteByte(byte(len(Proxy.User)))
@@ -297,12 +306,14 @@ func ConnectS5(c *net.Conn, Proxy *Proxy, Host string, PortNum uint16) bool {
 		bm.WriteByte(byte(len(Proxy.Pass)))
 		bm.WriteString(Proxy.Pass)
 		_, _ = (*c).Write(bm.Bytes())
-		i, _ = (*c).Read(bs)
-		if i < 2 {
-			return false
+		if _, err := io.ReadFull(*c, bs[:2]); err != nil {
+			return err
+		}
+		if bs[1] != 0 {
+			return errors.New("SOCKS5 negotiation failed")
 		}
 	} else {
-		return false
+		return errors.New("SOCKS5 negotiation failed")
 	}
 	bm.Reset()
 	bm.Write([]byte{5, 1, 0, 3})
@@ -312,20 +323,29 @@ func ConnectS5(c *net.Conn, Proxy *Proxy, Host string, PortNum uint16) bool {
 	binary.BigEndian.PutUint16(Port, PortNum)
 	bm.Write(Port)
 	_, _ = (*c).Write(bm.Bytes())
-	i, _ = (*c).Read(bs)
-	if i < 2 {
-		return false
+	// 精确读取 SOCKS5 应答，不能在分段读取时重置外层建连期限。
+	if _, err := io.ReadFull(*c, bs[:4]); err != nil {
+		return err
 	}
-	bm.Reset()
-	if bs[1] == 0 {
-		if i < 10 {
-			_ = (*c).SetDeadline(time.Now().Add(1000 * time.Millisecond))
-			i, _ = (*c).Read(bs)
-			_ = (*c).SetDeadline(time.Time{})
+	if bs[1] != 0 {
+		return errors.New("SOCKS5 negotiation failed")
+	}
+	var size int64
+	switch bs[3] {
+	case 1:
+		size = 4
+	case 4:
+		size = 16
+	case 3:
+		if _, err := io.ReadFull(*c, bs[:1]); err != nil {
+			return err
 		}
-		return true
+		size = int64(bs[0])
+	default:
+		return errors.New("SOCKS5 negotiation failed")
 	}
-	return false
+	_, err := io.CopyN(io.Discard, *c, size+2)
+	return err
 }
 
 func getHost(u *url.URL) string {
@@ -368,33 +388,50 @@ func parseURI(u *url.URL, proxy *Proxy) string {
 	return us
 }
 func IpDns(r string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	addr, _ := resolveAddress(ctx, r, net.DefaultResolver)
+	return addr
+}
+
+// DNS 等待不占用缓存锁，本地代理地址也不依赖其他主机的解析结果。
+func resolveAddress(ctx context.Context, address string, resolver *net.Resolver) (string, error) {
+	u, err := url.Parse("https://" + address)
+	if err != nil {
+		return "", err
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", errors.New("empty DNS host")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return net.JoinHostPort(ip.String(), u.Port()), nil
+	}
 	dnsLock.Lock()
-	defer dnsLock.Unlock()
-	s := dnsMap[r]
-	if s != nil {
-		//30分钟 更新一次DNS解析
-		if time.Now().Sub(s.Time) < time.Minute*30 {
-			return s.Value
+	cached := dnsMap[address]
+	dnsLock.Unlock()
+	if cached != nil && time.Since(cached.Time) < 30*time.Minute {
+		return cached.Value, nil
+	}
+	ips, err := resolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return "", err
+	}
+	if len(ips) == 0 {
+		return "", errors.New("DNS returned no addresses")
+	}
+	ip := ips[0]
+	for _, candidate := range ips {
+		if candidate.IP.To4() != nil {
+			ip = candidate
+			break
 		}
 	}
-	u, _ := url.Parse("https://" + r)
-	host := u.Hostname()
-	ip, e := net.ResolveIPAddr("ip", host)
-	if e != nil {
-		return ""
-	}
-	if ip.IP == nil {
-		return ""
-	}
-	Port := u.Port()
-	if ip.IP.To4() == nil {
-		s = &IpValue{Value: "[" + ip.IP.String() + "]:" + Port, Time: time.Now()}
-	} else {
-		s = &IpValue{Value: ip.IP.String() + ":" + Port, Time: time.Now()}
-	}
-
-	dnsMap[r] = s
-	return s.Value
+	addr := net.JoinHostPort(ip.String(), u.Port())
+	dnsLock.Lock()
+	dnsMap[address] = &IpValue{Value: addr, Time: time.Now()}
+	dnsLock.Unlock()
+	return addr, nil
 }
 
 // SetProxyIP 设置代理地址 使用本命令就无需使用 SetProxy
@@ -622,12 +659,39 @@ func (w *WinHttp) Send(data any) (_r *http.Response, _e error) {
 	var ok bool
 	var err error
 	var IsNewConn bool
+	if w.request == nil {
+		return nil, errors.New("Request Pointer is null ")
+	}
+	// 三次尝试共用建连期限，覆盖 DNS、拨号、代理协商和 TLS，不限制后续响应流。
+	budget := w.ConnectionTimeout
+	if budget <= 0 {
+		budget = 10 * time.Second
+	}
+	if w.Proxy != nil && w.Proxy.Address != "" && w.Proxy.Timeout > 0 {
+		proxyTimeout := time.Duration(w.Proxy.Timeout) * time.Millisecond
+		if proxyTimeout < budget {
+			budget = proxyTimeout
+		}
+		w.ReadTimeout, w.SendTimeout = proxyTimeout, proxyTimeout
+	}
+	ctx, cancel := context.WithTimeout(w.request.Context(), budget)
+	defer cancel()
 	for i := 0; i < 3; i++ {
-		ok, IsNewConn, resp, err = w.connect()
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		if w.Trace != nil {
+			w.Trace.Attempts++
+		}
+		ok, IsNewConn, resp, err = w.connect(ctx)
+		if err != nil {
+			w.Trace.FailedAttempt(err)
+		}
 		if resp != nil {
 			return resp, nil
 		}
 		if ok {
+			w.Trace.Next(netdiag.Write)
 			_ = w.WinPool.Conn.SetReadDeadline(time.Now().Add(1 * time.Millisecond))
 			_, b := w.WinPool.Bw.Peek(1)
 			if b != nil && strings.Index(b.Error(), "timeout") != -1 {
@@ -646,6 +710,7 @@ func (w *WinHttp) Send(data any) (_r *http.Response, _e error) {
 				}
 				w.WinPool = nil
 				err = errors.New("[Sunny] 连接超时... ")
+				w.Trace.FailedAttempt(b)
 				resp = nil
 				ok = false
 				if !IsNewConn {
@@ -669,6 +734,7 @@ func (w *WinHttp) Send(data any) (_r *http.Response, _e error) {
 		_ = w.WinPool.Conn.Close()
 		return nil, err
 	}
+	w.Trace.Next(netdiag.Headers)
 	_ = w.WinPool.Conn.SetDeadline(time.Now().Add(w.ReadTimeout))
 	//由于 http.ReadResponse 会自动将 返回的协议头 转为 MIME-style格式。所以安装了一个钩子获取到Heads 字符串,我们自己重写解析
 	w.WinPool.clearHeads()
@@ -800,7 +866,7 @@ func (w *WinHttp) Save() {
 			}
 		}
 	}
-	if w.PoolName == "" {
+	if w.PoolName == "" || (w.WinPool != nil && w.WinPool.prohibit) {
 		//进行断开会话，销毁会话，不进行储存会话
 		w.Shutdown()
 		return
@@ -856,7 +922,7 @@ func (w *WinHttp) Shutdown() {
 }
 
 // connect 建立连接
-func (w *WinHttp) connect() (_a bool, _b bool, _c *http.Response, _d error) {
+func (w *WinHttp) connect(ctx context.Context) (_a bool, _b bool, _c *http.Response, _d error) {
 	defer func() {
 		if r := recover(); r != nil {
 			_a = false
@@ -886,6 +952,9 @@ func (w *WinHttp) connect() (_a bool, _b bool, _c *http.Response, _d error) {
 	w.PoolName = host + Info
 	cnn := WinPool.GET(w.PoolName)
 	if cnn != nil {
+		if w.Trace != nil {
+			w.Trace.Reused = true
+		}
 		w.WinPool = cnn
 		return true, false, nil, nil
 	}
@@ -894,46 +963,54 @@ func (w *WinHttp) connect() (_a bool, _b bool, _c *http.Response, _d error) {
 	if firstHost, _, err = net.SplitHostPort(Info); err != nil {
 		return false, true, nil, err
 	}
-	if w.ConnectionTimeout == 0 {
-		w.SetOutTime(60*1000, 10*1000, 60*1000)
-	}
-	addr := IpDns(Info)
-	if addr == "" {
-		return false, true, nil, errors.New("DNS Lookup for \"" + firstHost + "\" failed. ")
-	}
-	if w.Proxy != nil {
-		if len(w.Proxy.Address) > 3 {
-			w.SetOutTime(w.Proxy.Timeout, w.Proxy.Timeout, w.Proxy.Timeout)
-		}
-	}
-	w.WinPool = &PoolInfo{}
-	w.WinPool.Conn, err = net.DialTimeout("tcp", addr, w.ConnectionTimeout)
+	w.Trace.Next(netdiag.DNS)
+	addr, err := resolveAddress(ctx, Info, net.DefaultResolver)
 	if err != nil {
-		return false, true, nil, errors.New(strings.Replace(err.Error(), addr, Info, 1))
+		return false, true, nil, err
 	}
+	w.Trace.Next(netdiag.TCP)
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false, true, nil, err
+	}
+	// 仅成功交给调用方的连接才保留。重试覆盖 WinPool 之前必须释放当前连接。
+	defer func() {
+		if !_a {
+			_ = raw.Close()
+			w.WinPool = nil
+		}
+	}()
+	deadline, _ := ctx.Deadline()
+	if err := raw.SetDeadline(deadline); err != nil {
+		return false, true, nil, err
+	}
+	w.WinPool = &PoolInfo{Conn: raw}
 	var fHost string
 	if fHost, _, err = net.SplitHostPort(w.request.URL.Host); err != nil {
 		fHost = w.request.URL.Host
 	}
 	if w.Proxy != nil {
 		if w.Proxy.Address != "" {
-			w.SetOutTime(w.Proxy.Timeout, w.Proxy.Timeout, w.Proxy.Timeout)
+			w.Trace.Next(netdiag.Proxy)
 			if w.Proxy.S5TypeProxy == false {
 				auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(w.Proxy.User+":"+w.Proxy.Pass))
 				if w.Proxy.User != "" {
 					w.SetHeader("Proxy-Authorization", auth)
 				}
 				if _tls {
+					headers := "CONNECT " + host + " HTTP/1.1\r\nHost: " + host + "\r\n"
 					if w.Proxy.User != "" {
-						_, _ = w.WinPool.Conn.Write([]byte("CONNECT " + host + " HTTP/1.1\r\nHost: " + host + "\r\nProxy-Authorization: " + auth + "\r\n\r\n"))
-					} else {
-						_, _ = w.WinPool.Conn.Write([]byte("CONNECT " + host + " HTTP/1.1\r\nHost: " + host + "\r\n\r\n"))
+						headers += "Proxy-Authorization: " + auth + "\r\n"
+					}
+					if _, err := io.WriteString(raw, headers+"\r\n"); err != nil {
+						return false, true, nil, err
 					}
 					ret, err := http.ReadResponse(bufio.NewReader(w.WinPool.Conn), w.request)
 					if err != nil {
 						return false, true, nil, err
 					}
 					if ret.StatusCode != 200 {
+						w.PoolName = ""
 						w.WinPool.Bw = bufio.NewReader(&MyConn{Conn: w.WinPool.Conn, hook: w.WinPool.SetHeads, inject: w.WinPool.inject})
 						w.WinPool.prohibit = true
 						return true, true, ret, nil
@@ -952,13 +1029,14 @@ func (w *WinHttp) connect() (_a bool, _b bool, _c *http.Response, _d error) {
 					Ports, _ := strconv.Atoi(w.request.URL.Port())
 					PortNum = uint16(Ports)
 				}
-				if ConnectS5(&w.WinPool.Conn, w.Proxy, fHost, PortNum) == false {
-					return false, true, nil, errors.New("Socket5 Authentication failed ")
+				if err := ConnectS5WithError(&w.WinPool.Conn, w.Proxy, fHost, PortNum); err != nil {
+					return false, true, nil, err
 				}
 			}
 		}
 	}
 	if _tls {
+		w.Trace.Next(netdiag.TLS)
 		cfg := w.cfg
 		if cfg == nil {
 			cfg = &tls.Config{ServerName: fHost}
@@ -974,13 +1052,16 @@ func (w *WinHttp) connect() (_a bool, _b bool, _c *http.Response, _d error) {
 		}
 		cfg.InsecureSkipVerify = true
 		tlsConn := tls.Client(w.WinPool.Conn, cfg)
-		err = tlsConn.Handshake()
+		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
-			return false, true, nil, errors.New("\"" + firstHost + "\" Handshake failed. ")
+			return false, true, nil, fmt.Errorf("%q TLS handshake failed: %w", firstHost, err)
 		}
 		w.WinPool.Conn = tlsConn
 	}
 	w.WinPool.Bw = bufio.NewReader(&MyConn{Conn: w.WinPool.Conn, hook: w.WinPool.SetHeads, inject: w.WinPool.inject})
+	if err := raw.SetDeadline(time.Time{}); err != nil {
+		return false, true, nil, err
+	}
 	w.WinPool.prohibit = false
 	return true, true, nil, nil
 

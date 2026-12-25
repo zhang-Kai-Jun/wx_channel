@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"wx_channel/internal/utils"
+	"github.com/qtgolang/SunnyNet/src/netdiag"
 )
 
 type macUpstreamRelay struct {
@@ -34,7 +34,7 @@ type cachedHealthyIP struct {
 func startMacUpstreamRelay() (string, func()) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		utils.Warn("[UpstreamRelay] 启动本地上游转发器失败: %v", err)
+		netdiag.Begin("mac_listen", "localhost", netdiag.Accept).Finish(0, err)
 		return "", func() {}
 	}
 	relay := &macUpstreamRelay{
@@ -42,101 +42,153 @@ func startMacUpstreamRelay() (string, func()) {
 		proxyURL:    "http://" + ln.Addr().String(),
 		healthyAddr: make(map[string]cachedHealthyIP),
 	}
-	go relay.serve()
-	utils.Info("[UpstreamRelay] macOS 多 IP 竞速上游转发器已启动: %s", relay.proxyURL)
+	ctx, stop := context.WithCancel(context.Background())
+	go relay.serve(ctx)
 	return relay.proxyURL, func() {
+		stop()
 		_ = ln.Close()
 	}
 }
 
-func (r *macUpstreamRelay) serve() {
+func (r *macUpstreamRelay) serve(ctx context.Context) {
 	for {
 		conn, err := r.ln.Accept()
 		if err != nil {
+			netdiag.Begin("mac_listen", "localhost", netdiag.Accept).Finish(0, err)
 			return
 		}
-		go r.handleConn(conn)
+		go r.handleConn(ctx, conn)
 	}
 }
 
-func (r *macUpstreamRelay) handleConn(clientConn net.Conn) {
-	defer clientConn.Close()
-	br := bufio.NewReader(clientConn)
+func (r *macUpstreamRelay) handleConn(ctx context.Context, client net.Conn) {
+	defer client.Close()
+	stopClient := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopClient()
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	br := bufio.NewReader(client)
+	started := time.Now()
 	req, err := http.ReadRequest(br)
 	if err != nil {
+		if err != io.EOF {
+			netdiag.Observe("mac_read", "localhost", netdiag.Headers, started, 2*time.Second, err)
+		}
 		return
 	}
 
-	if strings.EqualFold(req.Method, http.MethodConnect) {
-		target := req.Host
-		if _, _, err := net.SplitHostPort(target); err != nil {
-			target = net.JoinHostPort(target, "443")
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		upstream, err := r.dialFastest(ctx, target)
-		cancel()
-		if err != nil {
-			_, _ = io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-			return
-		}
-		defer upstream.Close()
-		_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
-
-		// 先把 bufio 中可能已预读的字节转发给上游
-		if n := br.Buffered(); n > 0 {
-			if buffered, err := br.Peek(n); err == nil {
-				_, _ = upstream.Write(buffered)
-			}
-		}
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_, _ = io.Copy(upstream, clientConn)
-			if tc, ok := upstream.(*net.TCPConn); ok {
-				_ = tc.CloseWrite()
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			_, _ = io.Copy(clientConn, upstream)
-			if tc, ok := clientConn.(*net.TCPConn); ok {
-				_ = tc.CloseWrite()
-			}
-		}()
-		wg.Wait()
-		return
-	}
-
-	// 普通 HTTP 代理请求转发
+	tunnel := strings.EqualFold(req.Method, http.MethodConnect)
 	target := req.Host
 	if target == "" {
 		target = req.URL.Host
 	}
 	if _, _, err := net.SplitHostPort(target); err != nil {
-		target = net.JoinHostPort(target, "80")
+		port := "80"
+		if tunnel {
+			port = "443"
+		}
+		target = net.JoinHostPort(strings.Trim(target, "[]"), port)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	upstream, err := r.dialFastest(ctx, target)
+	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	trace := netdiag.Begin("mac_relay", target, netdiag.TCP)
+	upstream, err := r.dialFastest(dialCtx, target, trace)
 	cancel()
 	if err != nil {
-		_, _ = io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+		trace.Finish(http.StatusBadGateway, err)
+		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
 	defer upstream.Close()
-	if err := req.Write(upstream); err != nil {
+	stopUpstream := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+	defer stopUpstream()
+
+	trace.Next(netdiag.Write)
+	if tunnel {
+		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			trace.Finish(0, err)
+			return
+		}
+		trace.Finish(http.StatusOK, nil)
+		_ = client.SetDeadline(time.Time{})
+		// br 中可能已有 TLS 握手字节，继续从同一个 reader 读取。
+		relayTunnel(client, upstream, br, target, 90*time.Second, 2*time.Second)
 		return
 	}
-	_, _ = io.Copy(clientConn, upstream)
+
+	// 普通 HTTP 每个连接只转发一次请求。
+	req.Close = true
+	_ = upstream.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err := req.Write(upstream); err != nil {
+		trace.Finish(0, err)
+		return
+	}
+	trace.Finish(0, nil)
+	_ = client.SetDeadline(time.Time{})
+	idle := time.AfterFunc(90*time.Second, func() {
+		netdiag.Observe("mac_http", target, netdiag.Idle, time.Now().Add(-90*time.Second), 0, context.DeadlineExceeded)
+		_ = upstream.Close()
+		_ = client.Close()
+	})
+	defer idle.Stop()
+	started = time.Now()
+	if _, err := io.Copy(relayWriter{client, idle, 90 * time.Second}, upstream); err != nil {
+		netdiag.Observe("mac_http", target, netdiag.Body, started, 0, err)
+	}
 }
 
-func (r *macUpstreamRelay) dialFastest(ctx context.Context, target string) (net.Conn, error) {
+// 两个方向共享空闲计时，持续传输的长视频不受建连超时限制。
+type relayWriter struct {
+	dst   io.Writer
+	timer *time.Timer
+	idle  time.Duration
+}
+
+func (w relayWriter) Write(b []byte) (int, error) {
+	n, err := w.dst.Write(b)
+	if n > 0 {
+		w.timer.Reset(w.idle)
+	}
+	return n, err
+}
+
+func relayTunnel(client, upstream net.Conn, br *bufio.Reader, target string, idle, drain time.Duration) {
+	started := time.Now()
+	closeBoth := func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	}
+	timer := time.AfterFunc(idle, func() {
+		netdiag.Observe("mac_tunnel", target, netdiag.Idle, time.Now().Add(-idle), 0, context.DeadlineExceeded)
+		closeBoth()
+	})
+	defer timer.Stop()
+	done := make(chan error, 2)
+	copyTo := func(dst net.Conn, src io.Reader) {
+		_, err := io.Copy(relayWriter{dst, timer, idle}, src)
+		if tcp, ok := dst.(*net.TCPConn); ok && err == nil {
+			err = tcp.CloseWrite()
+		}
+		done <- err
+	}
+	go copyTo(upstream, br)
+	go copyTo(client, upstream)
+	if err := <-done; err != nil {
+		netdiag.Observe("mac_tunnel", target, netdiag.Body, started, 0, err)
+		closeBoth()
+	} else {
+		// 一侧正常结束时保留短暂的反向收尾时间，避免永久等待失联对端。
+		stop := time.AfterFunc(drain, closeBoth)
+		defer stop.Stop()
+	}
+	<-done
+}
+
+func (r *macUpstreamRelay) dialFastest(ctx context.Context, target string, trace *netdiag.Trace) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err
 	}
 	if ip := net.ParseIP(host); ip != nil {
+		trace.Attempts++
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", target)
 	}
 
@@ -145,18 +197,21 @@ func (r *macUpstreamRelay) dialFastest(ctx context.Context, target string) (net.
 	cached, ok := r.healthyAddr[target]
 	r.mu.RUnlock()
 	if ok && time.Now().Before(cached.expiresAt) {
+		trace.Attempts++
 		fastCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		conn, err := (&net.Dialer{}).DialContext(fastCtx, "tcp", cached.addr)
 		cancel()
 		if err == nil {
 			return conn, nil
 		}
+		trace.FailedAttempt(err)
 		r.mu.Lock()
 		delete(r.healthyAddr, target)
 		r.mu.Unlock()
 	}
 
 	// 解析全部 IPv4 地址并并发竞速，自动跳过黑洞/超时节点
+	trace.Next(netdiag.DNS)
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if err != nil || len(ips) == 0 {
 		ips, err = net.DefaultResolver.LookupIP(ctx, "ip", host)
@@ -171,6 +226,8 @@ func (r *macUpstreamRelay) dialFastest(ctx context.Context, target string) (net.
 		err  error
 	}
 
+	trace.Next(netdiag.TCP)
+	trace.Attempts++
 	raceCtx, cancelRace := context.WithCancel(ctx)
 	defer cancelRace()
 	results := make(chan dialResult, len(ips))

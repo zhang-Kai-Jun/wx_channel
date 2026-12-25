@@ -390,7 +390,11 @@ func (a NFApi) NfDeleteRules() (NF_STATUS, error) {
 
 // 设置规则
 func (a NFApi) NfSetRules(rule []NF_RULE) (NF_STATUS, error) {
-	return ret(a.nf_setRules.Call(uintptr(unsafe.Pointer(&rule)), uintptr(int32(len(rule)))))
+	if len(rule) == 0 {
+		return a.NfDeleteRules()
+	}
+	// DLL 需要连续的 NF_RULE 数组首地址，不能传 Go slice 头。
+	return ret(a.nf_setRules.Call(uintptr(unsafe.Pointer(&rule[0])), uintptr(len(rule))))
 }
 
 // 添加扩展规则

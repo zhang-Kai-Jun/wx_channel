@@ -61,6 +61,10 @@ void closeTcpConnectionByPid(DWORD pid, DWORD ulAf) {
 			// 遍历 TCP 连接列表，查找指定 PID 的连接
 			for (DWORD i = 0; i < tcpTable->dwNumEntries; i++) {
 				MIB_TCPROW_OWNER_PID* tcpRow = &tcpTable->table[i];
+				// 按 PID 重连时保留 127.0.0.0/8，地址字段为网络字节序。
+				if (pid != (DWORD)-1 && ulAf == AF_INET && (tcpRow->dwRemoteAddr & 0xff) == 127) {
+					continue;
+				}
 				if ((pid == -1 && tcpRow->dwState == MIB_TCP_STATE_ESTAB) || (tcpRow->dwOwningPid == pid && tcpRow->dwState == MIB_TCP_STATE_ESTAB)) {
 					// 关闭指定的 TCP 连接
 					MIB_TCPROW tcpRow2;

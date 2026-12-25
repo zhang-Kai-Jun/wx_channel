@@ -70,7 +70,11 @@ func MessageBox(caption, text string, style uintptr) (result int) {
 	return
 }
 
-func ApiInit() bool {
+func ApiInit() bool { return apiInit(false) }
+
+func InitPIDProxy() bool { return apiInit(true) }
+
+func apiInit(pidOnly bool) bool {
 	if apiLoad == false {
 		DLLPath := Install()
 		er := Api.Load(DLLPath)
@@ -97,6 +101,11 @@ func ApiInit() bool {
 		}
 		if a != 0 {
 			return false
+		}
+		if pidOnly {
+			// 初始白名单为空。进程监视器首次扫描成功后再批量安装规则。
+			apiNfInit = true
+			return true
 		}
 		_, er = AddRule(false, IPPROTO_TCP, 0, D_OUT, 0, 0, AF_INET, "", "", "", "", NF_INDICATE_CONNECT_REQUESTS)  //TCP
 		_, er = AddRule(false, IPPROTO_TCP, 0, D_OUT, 0, 0, AF_INET6, "", "", "", "", NF_INDICATE_CONNECT_REQUESTS) //TCP

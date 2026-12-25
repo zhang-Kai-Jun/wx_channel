@@ -14,6 +14,7 @@ import (
 	"wx_channel/internal/utils"
 
 	"github.com/qtgolang/SunnyNet/SunnyNet"
+	"github.com/qtgolang/SunnyNet/src/netdiag"
 )
 
 // CDNProxyHandler 使用 Go 标准库 HTTP/2 客户端代理 res.wx.qq.com 的静态资源 GET 请求，
@@ -69,10 +70,6 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		return false
 	}
 	path := Conn.Request.URL.Path
-	isLiteAppSDK := domainpolicy.IsLiteAppSDKResource(host, path)
-	if isLiteAppSDK {
-		utils.Info("[LiteAppTrace] sdk_request method=%s path=%s pid=%d range=%q cache_control=%q", Conn.Request.Method, path, Conn.PID, Conn.Request.Header.Get("Range"), Conn.Request.Header.Get("Cache-Control"))
-	}
 	if Conn.Request.Method != http.MethodGet || Conn.Request.Header.Get("Range") != "" {
 		return false
 	}
@@ -88,7 +85,6 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		if query.Has(webAPICacheKey) {
 			query.Del(webAPICacheKey)
 			upstream.RawQuery = query.Encode()
-			utils.Info("[Web API] 收到本次页面的业务模块请求，资源=%s", path)
 		}
 	}
 	cacheKey := upstream.RequestURI()
@@ -101,9 +97,6 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		now := time.Now()
 		cached, ok := h.cachedResponse(cacheKey, Conn.Request.Header, now)
 		if ok {
-			if isLiteAppSDK {
-				utils.Info("[LiteAppTrace] sdk_memory_cache path=%s bytes=%d", path, len(cached.body))
-			}
 			Conn.StopRequest(http.StatusOK, cached.body, cached.responseHeaders(now))
 			return true
 		}
@@ -112,10 +105,6 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	targetURL := "https://res.wx.qq.com" + cacheKey
 	statusCode, respHeaders, body, err := h.fetchWithRetry(Conn.Request.Context(), targetURL, Conn.Request.Header, needsRewrite)
 	if err != nil {
-		if isLiteAppSDK {
-			utils.Warn("[LiteAppTrace] sdk_upstream_error path=%s error=%v", path, err)
-		}
-		utils.Warn("[CDN代理] 拉取失败 %s: %v", targetURL, err)
 		return false
 	}
 
@@ -123,9 +112,6 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	canCacheBody := !strictWebAPICache
 	if needsRewrite && statusCode == http.StatusOK {
 		rewritten, rewrote := h.scriptHandler.RewriteJSBody(host, path, body)
-		if isLiteAppSDK {
-			utils.Info("[LiteAppTrace] sdk_rewrite path=%s rewritten=%t original_bytes=%d result_bytes=%d", path, rewrote, len(body), len(rewritten))
-		}
 		if rewrote {
 			body = rewritten
 			canCacheBody = !strictWebAPICache || bytes.Contains(body, []byte(webAPIRegistrationMarker))
@@ -138,9 +124,6 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		if strictWebAPICache && !canCacheBody {
 			utils.Warn("[Web API] 模块未能注册 APILoaded，资源=%s；本次响应不缓存", path)
 		}
-	}
-	if isLiteAppSDK && statusCode != http.StatusOK {
-		utils.Warn("[LiteAppTrace] sdk_upstream_status path=%s status=%d", path, statusCode)
 	}
 	if statusCode == http.StatusOK && staticResource && outHeaders.Get("Content-Type") == "" {
 		outHeaders.Set("Content-Type", inferCDNContentType(path))
@@ -179,9 +162,18 @@ func inferCDNContentType(path string) string {
 	}
 }
 
-func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, origHeaders http.Header, skipConditional bool) (int, http.Header, []byte, error) {
+func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, origHeaders http.Header, skipConditional bool) (status int, headers http.Header, data []byte, resultErr error) {
+	// 拦截器成功响应的状态和总耗时由 SunnyNet 记录。这里补充回退前的失败和重试。
+	trace := netdiag.Begin("mac_cdn", "res.wx.qq.com", netdiag.Fetch)
+	defer func() {
+		if resultErr != nil || trace.Attempts > 1 {
+			trace.Finish(status, resultErr)
+		}
+	}()
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		trace.Attempts++
+		trace.Next(netdiag.Fetch)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			return 0, nil, nil, err
@@ -202,6 +194,7 @@ func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, 
 		if err != nil {
 			lastErr = err
 		} else {
+			trace.Next(netdiag.Body)
 			body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBodySize+1))
 			_ = resp.Body.Close()
 			if readErr == nil {
@@ -212,6 +205,7 @@ func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, 
 			}
 			lastErr = readErr
 		}
+		trace.FailedAttempt(lastErr)
 		if attempt < 2 {
 			select {
 			case <-ctx.Done():

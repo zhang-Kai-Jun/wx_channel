@@ -5,16 +5,15 @@ package NFapi
 
 import "C"
 import (
-	"fmt"
 	"github.com/qtgolang/SunnyNet/public"
-	"github.com/qtgolang/SunnyNet/src/iphlpapi"
+	"github.com/qtgolang/SunnyNet/src/netdiag"
 	"net"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -134,20 +133,6 @@ func GetPid() string {
 
 var ExePid, _ = strconv.Atoi(GetPid())
 
-func getIPV6Lan() string {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return ""
-	}
-	for _, addr := range addrs {
-		ipv6 := regexp.MustCompile(`(\w+:){7}\w+`).FindString(addr.String())
-		if strings.Count(ipv6, ":") == 7 {
-			return ipv6
-		}
-	}
-	return ""
-}
-
 // 实现 tcpConnectRequest 函数，用于处理 TCP 连接请求
 func tcpConnectRequest(id uint64, pConnInfo *NF_TCP_CONN_INFO) {
 	if pConnInfo == nil {
@@ -162,51 +147,43 @@ func tcpConnectRequest(id uint64, pConnInfo *NF_TCP_CONN_INFO) {
 		return
 	}
 
-	// 获取进程名，并检查是否在代理名单中
-	_, _, ProcessName := Api.NfgetProcessNameA(pConnInfo.ProcessId.Get())
-	proxyLock.Lock()
-	if HookProcess == false {
-		if proxyName[strings.ToLower(ProcessName)] == false {
-			if proxyPid[pConnInfo.ProcessId.Get()] == false {
-				proxyLock.Unlock()
-				_, _ = Api.NfTcpDisableFiltering(id)
-				return
-			}
-		}
+	defer netdiag.Observe("win_connect", "", netdiag.Driver, time.Now(), 200*time.Millisecond, nil)
+	// 匹配 PID 不需要查询进程名，也不必为本地连接扫描整张 TCP 表。
+	_, remote := pConnInfo.RemoteAddress.GetIP()
+	if remote.IsLoopback() {
+		return
 	}
+	pid := pConnInfo.ProcessId.Get()
+	proxyLock.Lock()
+	allowed := HookProcess || proxyPid[pid]
+	checkName := len(proxyName) != 0
 	proxyLock.Unlock()
+	if !allowed && checkName {
+		_, _, name := Api.NfgetProcessNameA(pid)
+		proxyLock.Lock()
+		allowed = proxyName[strings.ToLower(name)]
+		proxyLock.Unlock()
+	}
+	if !allowed {
+		_, _ = Api.NfTcpDisableFiltering(id)
+		return
+	}
 
 	// 如果连接是 IPv6 的，则将连接的远程地址改为本地 IPv6 地址，并保存到代理列表中
 	if pConnInfo.RemoteAddress.IsIpv6() {
 		_, IP := pConnInfo.RemoteAddress.GetIP()
 		p4 := IP.To4()
 		if len(p4) != net.IPv4len {
-			if p4.String() == "127.0.0.1" || p4.String() == "::1" || p4.String() == "[::1]" {
-				__Port := fmt.Sprintf("%d", int(pConnInfo.RemoteAddress.GetPort()))
-				__pid := iphlpapi.GetTcpInfoPID(p4.String()+":"+__Port, 0)
-				__ProcessId := strconv.Itoa(int(pConnInfo.ProcessId.Get()))
-				if __pid == __ProcessId {
-					return
-				}
-			}
 			//这里是IPV6
 			Process := &ProcessInfo{Pid: strconv.Itoa(int(pConnInfo.ProcessId.Get())), RemoteAddress: IP.String(), RemoteProt: pConnInfo.RemoteAddress.GetPort(), Id: id, V6: true}
 			proxyLock.Lock()
 			proxy[pConnInfo.LocalAddress.GetPort()] = Process
 			proxyLock.Unlock()
-			pConnInfo.RemoteAddress.SetIP(false, net.ParseIP(getIPV6Lan()))
+			pConnInfo.RemoteAddress.SetIP(false, net.IPv6loopback)
 			pConnInfo.RemoteAddress.SetPort(ProcessPortInt)
 			return
 		}
 
-		if p4.String() == "127.0.0.1" {
-			__Port := fmt.Sprintf("%d", int(pConnInfo.RemoteAddress.GetPort()))
-			__pid := iphlpapi.GetTcpInfoPID(p4.String()+":"+__Port, 0)
-			__ProcessId := strconv.Itoa(int(pConnInfo.ProcessId.Get()))
-			if __pid == __ProcessId {
-				return
-			}
-		}
 		//这里实际上还是IPV4
 		Process := &ProcessInfo{Pid: strconv.Itoa(int(pConnInfo.ProcessId.Get())), RemoteAddress: p4.String(), RemoteProt: pConnInfo.RemoteAddress.GetPort(), Id: id}
 		pConnInfo.RemoteAddress.Data2[12] = 127
@@ -224,14 +201,6 @@ func tcpConnectRequest(id uint64, pConnInfo *NF_TCP_CONN_INFO) {
 
 	// 如果连接是 IPv4 的，则将连接的远程地址改为本地 IPv4 地址，并保存到代理列表中
 	_, i := pConnInfo.RemoteAddress.GetIP()
-	if i.String() == "127.0.0.1" {
-		__Port := fmt.Sprintf("%d", int(pConnInfo.RemoteAddress.GetPort()))
-		__pid := iphlpapi.GetTcpInfoPID(i.String()+":"+__Port, 0)
-		__ProcessId := strconv.Itoa(int(pConnInfo.ProcessId.Get()))
-		if __pid == __ProcessId {
-			return
-		}
-	}
 	Process := &ProcessInfo{Pid: strconv.Itoa(int(pConnInfo.ProcessId.Get())), RemoteAddress: i.String(), RemoteProt: pConnInfo.RemoteAddress.GetPort(), Id: id}
 	proxyLock.Lock()
 	proxy[pConnInfo.LocalAddress.GetPort()] = Process
@@ -296,7 +265,7 @@ func isEmpower(id uint64) (bool, SockaddrInx, uint32, NF_UDP_CONN_INFO) {
 		if proxyName[strings.ToLower(ProcessName)] == false {
 			if proxyPid[pConnInfo.ProcessId.Get()] == false {
 				proxyLock.Unlock()
-				Api.NfTcpDisableFiltering(id)
+				Api.NfUdpDisableFiltering(id)
 				return false, pConnInfo.LocalAddress, pConnInfo.ProcessId.Get(), pConnInfo
 			}
 		}

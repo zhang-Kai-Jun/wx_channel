@@ -396,6 +396,13 @@ func LogFileInfo(format string, args ...interface{}) {
 	GetLogger().FileInfo(format, args...)
 }
 
+// LogNetworkWarning 只写服务日志，独立于控制台及普通请求的输出开关。
+func LogNetworkWarning(line string) {
+	if logger := GetLogger(); logger != nil {
+		logger.fileLogger.Warn().Msg(line)
+	}
+}
+
 // LogFileError 记录已通过 CLI 输出到标准错误的服务错误。
 func LogFileError(err error) {
 	GetLogger().fileLogger.Error().Err(err).Msg("服务退出")

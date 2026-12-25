@@ -75,6 +75,7 @@ type ClientStateBody struct {
 }
 
 type ClientStatus struct {
+	ShortLinkID     string          `json:"short_link_id,omitempty"`
 	PageInstanceID  string          `json:"page_instance_id"`
 	WorkID          string          `json:"work_id"`
 	RemoteAddr      string          `json:"remote_addr"`

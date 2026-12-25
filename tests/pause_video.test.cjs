@@ -815,3 +815,29 @@ if (process.env.PAUSE_DOM_FIXTURE) {
     assert.equal(state.paused, true);
   });
 }
+
+for (const url of [
+  'https://liteapp.weixin.qq.com/a/finder/app/pages/lite/feed?eid=x&context_id=y',
+  'https://channels.weixin.qq.com/web/pages/feed?oid=sample&nid=two'
+]) test(`Mac ${new URL(url).pathname} 作品 DOM 晚于连接时立即同步，同一作品不重复上报`, async () => {
+  const { window, document } = setup('<div id="app"></div>', undefined, { url });
+  window.__sph_mac_feed = true;
+  const client = window.__wx_api_client;
+  const ids = [];
+  client.sendClientState = () => ids.push(client.currentWorkId());
+  try {
+    client.startAutoPause();
+    const card = document.createElement('div');
+    card.id = 'flow-feed-first';
+    document.getElementById('app').appendChild(card);
+    await Promise.resolve();
+    card.className = 'loaded';
+    await Promise.resolve();
+    card.id = 'flow-feed-second';
+    await Promise.resolve();
+    assert.deepEqual(ids, ['first', 'second']);
+  } finally {
+    client.stopAutoPause();
+    window.close();
+  }
+});

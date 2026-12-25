@@ -10,9 +10,11 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"wx_channel/internal/domainpolicy"
@@ -81,17 +83,15 @@ func prepareBrowserCache(ctx context.Context, profilesRoot string) (cacheCleanup
 			scanErrors = append(scanErrors, err)
 			continue
 		}
-		for _, file := range files {
-			if !cacheFilePattern.MatchString(file.Name()) || !file.Type().IsRegular() {
-				continue
-			}
-			cachePath := filepath.Join(cacheDir, file.Name())
-			matches, err := simpleCacheMatches(cachePath)
-			if err != nil {
-				scanErrors = append(scanErrors, fmt.Errorf("read %s: %w", cachePath, err))
-			} else if matches {
-				candidates = append(candidates, candidate{path: cachePath})
-			}
+		matches, err := scanSimpleCache(ctx, cacheDir, files)
+		if err != nil {
+			scanErrors = append(scanErrors, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return result, errors.Join(append(scanErrors, err)...)
+		}
+		for _, path := range matches {
+			candidates = append(candidates, candidate{path: path})
 		}
 	}
 	result.matched = len(candidates)
@@ -101,7 +101,7 @@ func prepareBrowserCache(ctx context.Context, profilesRoot string) (cacheCleanup
 		}
 		var backupDir string
 		if c.blockfile {
-			backupDir, err = moveBlockfileCache(c.path)
+			backupDir, err = moveBlockfileCache(ctx, c.path)
 		} else {
 			backupDir, err = moveSimpleCache(c.path)
 		}
@@ -112,6 +112,42 @@ func prepareBrowserCache(ctx context.Context, profilesRoot string) (cacheCleanup
 		}
 	}
 	return result, errors.Join(scanErrors...)
+}
+
+// Each Web profile can have tens of thousands of files. Bound concurrent
+// header reads and finish them before rechecking and moving any entries.
+func scanSimpleCache(ctx context.Context, dir string, files []os.DirEntry) ([]string, error) {
+	const readers = 4
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var matches []string
+	var readErrors []error
+	for worker := 0; worker < min(readers, len(files)); worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := worker; i < len(files) && ctx.Err() == nil; i += readers {
+				file := files[i]
+				if !file.Type().IsRegular() || !cacheFilePattern.MatchString(file.Name()) {
+					continue
+				}
+				path := filepath.Join(dir, file.Name())
+				match, err := simpleCacheMatches(path)
+				if !match && err == nil {
+					continue
+				}
+				mu.Lock()
+				if err != nil {
+					readErrors = append(readErrors, fmt.Errorf("read %s: %w", path, err))
+				} else {
+					matches = append(matches, path)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return matches, errors.Join(readErrors...)
 }
 
 func isValidCacheDirectory(path string) (bool, error) {
@@ -408,7 +444,17 @@ func (r *blockfileReader) read(addr uint32, length int) ([]byte, error) {
 	return data, err
 }
 
-func moveBlockfileCache(cacheDir string) (string, error) {
+func moveBlockfileCache(ctx context.Context, cacheDir string) (string, error) {
+	// Blockfile stores unrelated entries in shared files. Only back it up
+	// as a directory when the browser is offline. Simple Cache never needs this.
+	err := exec.CommandContext(ctx, "/usr/bin/pgrep", "-x", "WeChatAppEx").Run()
+	if err == nil {
+		return "", errors.New("微信内置浏览器正在使用旧版共享缓存，无法安全移走整个缓存目录")
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return "", fmt.Errorf("检查旧版共享缓存占用失败: %w", err)
+	}
 	for _, dir := range []string{filepath.Dir(cacheDir), cacheDir} {
 		valid, err := isValidCacheDirectory(dir)
 		if err != nil {

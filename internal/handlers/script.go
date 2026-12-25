@@ -384,11 +384,18 @@ func (h *ScriptHandler) buildInjectedScripts(path string) string {
 
 	// API 客户端脚本 - 必须在其他脚本之前加载
 	apiClientScript := fmt.Sprintf(`<script>%s</script>`, string(h.apiClientJS))
-	// if h.targetOS() == "darwin" {
-	// 	apiClientScript = strings.Replace(apiClientScript, "var el = validCards[cardIndex];", "var el = validCards[cardIndex]; perfLog('navigation_card_selected', { index: cardIndex, cards: validCards.length, connected: el.isConnected });", 1)
-	// 	apiClientScript = strings.Replace(apiClientScript, "el.click();", "try { perfLog('navigation_click', { index: cardIndex, connected: el.isConnected }); el.click(); perfLog('navigation_click_returned', { index: cardIndex }); } catch (clickError) { perfLog('navigation_click_failed', { index: cardIndex, error_name: clickError.name }); throw clickError; }", 1)
-	// 	apiClientScript = strings.Replace(apiClientScript, "console.error('[API客户端] 未找到索引 ' + cardIndex", "perfLog('navigation_card_missing', { index: cardIndex, cards: validCards.length }); console.error('[API客户端] 未找到索引 ' + cardIndex", 1)
-	// }
+	if h.targetOS() == "darwin" {
+		if path == "/web/pages/feed" {
+			apiClientScript = "<script>window.__sph_mac_feed=true;</script>" + apiClientScript
+		}
+		if path == "/web/pages/home" {
+			// 与 app.startWebSocketServer 共用端口约定。常驻首页不再轮询其他应用的端口。
+			apiClientScript = fmt.Sprintf("<script>window.__sph_mac_home_port=%d;</script>", h.getConfig().Port+1) + apiClientScript
+		}
+		// apiClientScript = strings.Replace(apiClientScript, "var el = validCards[cardIndex];", "var el = validCards[cardIndex]; perfLog('navigation_card_selected', { index: cardIndex, cards: validCards.length, connected: el.isConnected });", 1)
+		// apiClientScript = strings.Replace(apiClientScript, "el.click();", "try { perfLog('navigation_click', { index: cardIndex, connected: el.isConnected }); el.click(); perfLog('navigation_click_returned', { index: cardIndex }); } catch (clickError) { perfLog('navigation_click_failed', { index: cardIndex, error_name: clickError.name }); throw clickError; }", 1)
+		// apiClientScript = strings.Replace(apiClientScript, "console.error('[API客户端] 未找到索引 ' + cardIndex", "perfLog('navigation_card_missing', { index: cardIndex, cards: validCards.length }); console.error('[API客户端] 未找到索引 ' + cardIndex", 1)
+	}
 
 	// 页面保活脚本 - 防止页面休眠
 	keepAliveScript := fmt.Sprintf(`<script>%s</script>`, string(h.keepAliveJS))

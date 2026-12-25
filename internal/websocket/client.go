@@ -362,7 +362,6 @@ func (c *Client) TouchPing() {
 
 func (c *Client) UpdateState(state ClientStateBody) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	c.pagePath = state.PagePath
 	c.href = state.Href
@@ -383,6 +382,10 @@ func (c *Client) UpdateState(state ClientStateBody) {
 	c.methods = make(map[string]bool)
 	for k, v := range state.Methods {
 		c.methods[k] = v
+	}
+	c.mu.Unlock()
+	if c.hub != nil {
+		c.hub.observeMacShare(c, state)
 	}
 }
 

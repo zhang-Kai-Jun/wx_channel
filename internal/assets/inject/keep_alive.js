@@ -1,23 +1,20 @@
 /**
  * @file 保持页面活跃 - 防止页面休眠导致API调用超时
- * @version 3.3 - 缩短刷新间隔为15分钟，防止内存溢出
+ * @version 3.4 - 仅保活，避免定时重载导致任务绑定的页面实例失效
  */
-console.log('[keep_alive.js] 加载页面保活模块 v3.3 (自动刷新已启用)');
+console.log('[keep_alive.js] 加载页面保活模块 v3.4');
 
 window.__wx_keep_alive = {
     wakeLock: null,
     activityTimer: null,
     domActivityTimer: null,
     heartbeatTimer: null,
-    refreshTimer: null,
     isActive: false,
-    lastRefreshTime: Date.now(),
     stats: {
         startTime: Date.now(),
         heartbeats: 0,
         wakeLockRenewals: 0,
-        visibilityChanges: 0,
-        refreshCount: 0
+        visibilityChanges: 0
     },
 
     // 初始化
@@ -44,9 +41,6 @@ window.__wx_keep_alive = {
 
         // 方法5: 定期发送心跳到后端（可选，用于监控）
         this.startHeartbeat();
-
-        // 方法6: 定期刷新页面（每10分钟刷新一次，防止连接超时）
-        this.startAutoRefresh();
 
         // 添加全局访问方法
         window.getKeepAliveStats = () => this.getStats();
@@ -224,68 +218,12 @@ window.__wx_keep_alive = {
         }
     },
 
-    // 定期刷新页面（最后的保活手段）
-    startAutoRefresh: function () {
-        // 每 180 分钟刷新一次页面，防止内存溢出
-        const REFRESH_INTERVAL = 180 * 60 * 1000; // 180 分钟
-
-        this.refreshTimer = setInterval(() => {
-            const now = Date.now();
-            const timeSinceLastRefresh = now - this.lastRefreshTime;
-
-            // 只有在页面运行超过 15 分钟时才刷新
-            if (timeSinceLastRefresh >= REFRESH_INTERVAL) {
-                this.performRefresh('定期刷新（防止内存溢出）');
-            }
-        }, REFRESH_INTERVAL);
-
-        // 尝试恢复之前的统计信息
-        try {
-            const savedStats = sessionStorage.getItem('__wx_keep_alive_stats');
-            if (savedStats) {
-                const parsed = JSON.parse(savedStats);
-                this.stats.refreshCount = (parsed.refreshCount || 0);
-                this.lastRefreshTime = parsed.lastRefreshTime || Date.now();
-                console.log(`[页面保活] ✅ 恢复统计信息: 已刷新 ${this.stats.refreshCount} 次`);
-            }
-        } catch (e) {
-            console.error('[页面保活] 恢复状态失败:', e);
-        }
-
-        console.log('[页面保活] ✅ 自动刷新已启动 (15分钟间隔，防止内存溢出)');
-    },
-
-    // 执行页面刷新（可被外部调用）
-    performRefresh: function (reason) {
-        reason = reason || '手动刷新';
-        const now = Date.now();
-
-        this.stats.refreshCount++;
-        console.warn(`[页面保活] 🔄 执行刷新: ${reason} (第 ${this.stats.refreshCount} 次)`);
-        console.log('[页面保活] 刷新前统计:', this.getStats());
-
-        // 保存当前状态到 sessionStorage
-        try {
-            sessionStorage.setItem('__wx_keep_alive_stats', JSON.stringify({
-                ...this.stats,
-                lastRefreshTime: now,
-                lastRefreshReason: reason
-            }));
-        } catch (e) {
-            console.error('[页面保活] 保存状态失败:', e);
-        }
-
-        // 刷新页面
-        window.location.reload();
-    },
-
     // 获取统计信息
     getStats: function () {
         return {
             ...this.stats,
             uptime: Date.now() - this.stats.startTime,
             uptimeMinutes: Math.floor((Date.now() - this.stats.startTime) / 60000),
-            timeSinceLastRefresh: Date.now() - this.lastRefreshTime,
             isActive: this.isActive,
             isVisible: !document.hidden,
             hasWakeLock: !!this.wakeLock
@@ -324,11 +262,6 @@ window.__wx_keep_alive = {
             this.heartbeatTimer = null;
         }
 
-        if (this.refreshTimer) {
-            clearInterval(this.refreshTimer);
-            this.refreshTimer = null;
-        }
-
         // 移除DOM标记
         const marker = document.getElementById('__wx_keep_alive_marker');
         if (marker) {
@@ -353,6 +286,5 @@ window.addEventListener('beforeunload', () => {
     window.__wx_keep_alive.stop();
 });
 
-console.log('[keep_alive.js] 页面保活模块加载完成 v3.3 (自动刷新已启用 - 15分钟间隔)');
+console.log('[keep_alive.js] 页面保活模块加载完成 v3.4');
 console.log('[keep_alive.js] 使用 window.getKeepAliveStats() 查看统计信息');
-console.log('[keep_alive.js] 页面将每15分钟自动刷新一次，防止内存溢出');

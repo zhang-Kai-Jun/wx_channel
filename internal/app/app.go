@@ -279,8 +279,12 @@ func (app *App) Run() (runErr error) {
 		}
 		defer func() {
 			if err := restore(); err != nil {
+				// utils.Warn("macOS 代理还原未通过复检，保留恢复记录")
 				runErr = errors.Join(runErr, fmt.Errorf("还原 macOS 系统代理失败: %w", err))
 			}
+			// else {
+			// 	utils.Info("macOS 代理清理完成，已保留外部变更")
+			// }
 		}()
 		// utils.Info("✓ macOS 系统代理已启用 (%s -> 127.0.0.1:%d)", serviceName, app.Port)
 	}
@@ -306,8 +310,13 @@ func (app *App) Run() (runErr error) {
 	wsPort := app.Port + 1
 	go app.startWebSocketServer(wsPort)
 
-	// 微信内置浏览器重启后即可连接服务。
-	liteapp.StartCacheCleanup(context.Background())
+	if err := liteapp.StartCacheCleanup(context.Background()); err != nil {
+		return fmt.Errorf("视频号浏览器初始化失败: %w", err)
+	}
+	if os_env == "darwin" {
+		app.APIHandler.MarkBrowserReady()
+		// utils.Info("✓ 视频号浏览器初始化完成，可以打开链接")
+	}
 
 	// 启动 Windows 自动独立窗口监听
 	if os_env == "windows" {

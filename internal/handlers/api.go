@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"wx_channel/internal/config"
@@ -21,6 +23,7 @@ import (
 
 // APIHandler API请求处理器
 type APIHandler struct {
+	browserReady   atomic.Bool
 	platform       string
 	cfg            *config.Config
 	currentURL     string
@@ -657,6 +660,11 @@ func (h *APIHandler) HandleCommentOperationResult(Conn *SunnyNet.HttpConn) {
 	Conn.StopRequest(200, string(data), headers)
 }
 
+// MarkBrowserReady 在缓存处理和旧浏览器退出后才允许宿主启动第一个页面。
+func (h *APIHandler) MarkBrowserReady() {
+	h.browserReady.Store(true)
+}
+
 // HandleDOMActionHealth 健康检查（GET /__wx_channels_api/health）
 func (h *APIHandler) HandleDOMActionHealth(Conn *SunnyNet.HttpConn) {
 	path := Conn.Request.URL.Path
@@ -668,8 +676,12 @@ func (h *APIHandler) HandleDOMActionHealth(Conn *SunnyNet.HttpConn) {
 	headers.Set("Content-Type", "application/json")
 	h.setCORSHeadersFromConn(Conn, headers)
 
-	// 检查 WebSocket Hub 是否可用
-	hubReady := h.domActionHub != nil
+	// 宿主按 status 等待冷启动完成。此时不要求有页面连接，否则首次开窗会死锁。
+	status := "healthy"
+	if h.targetOS() == "darwin" && !h.browserReady.Load() {
+		status = "starting"
+	}
+	hubReady := h.domActionHub != nil && status == "healthy"
 	clientCount := 0
 	apiReady := false
 	clientPagePath := ""
@@ -678,7 +690,7 @@ func (h *APIHandler) HandleDOMActionHealth(Conn *SunnyNet.HttpConn) {
 		clientCount = h.domActionHub.ClientCount()
 		// 检查是否有已就绪的客户端（支持 DOM Action 的客户端）
 		readyCount := h.domActionHub.ReadyClientCount("key:channels:dom_action")
-		apiReady = readyCount > 0
+		apiReady = hubReady && readyCount > 0
 		// 获取当前客户端的页面路径
 		clientPagePath = h.domActionHub.GetClientPagePath()
 		// 获取正在执行导航的客户端的页面路径
@@ -687,7 +699,7 @@ func (h *APIHandler) HandleDOMActionHealth(Conn *SunnyNet.HttpConn) {
 
 	result := map[string]interface{}{
 		"success":                  true,
-		"status":                   "healthy",
+		"status":                   status,
 		"time":                     time.Now().Unix(),
 		"hub_ready":                hubReady,
 		"clients":                  clientCount,
@@ -696,6 +708,10 @@ func (h *APIHandler) HandleDOMActionHealth(Conn *SunnyNet.HttpConn) {
 		"clientPagePath":           clientPagePath,
 		"navigatingClientPagePath": navigatingClientPagePath,
 		"clientStatuses":           h.domActionHub.ClientStatuses(),
+	}
+	if h.targetOS() == "darwin" && runtime.GOARCH == "arm64" {
+		result["service_pid"] = os.Getpid()
+		result["client_generation"] = h.domActionHub.ClientGeneration()
 	}
 
 	resultJSON, _ := json.Marshal(result)

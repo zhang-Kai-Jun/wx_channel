@@ -20,6 +20,7 @@ func (h *Hub) CallMacOpenLink(url string, timeout time.Duration) (json.RawMessag
 	if err != nil {
 		return nil, err
 	}
+	h.beginMacShare(url)
 	return h.callAPIOnClient(client, domActionKey, DOMActionBody{
 		Action: "open_mac_link", Target: "page", URL: url, PageInstanceID: client.Status().PageInstanceID,
 	}, timeout)
@@ -54,10 +55,18 @@ func (h *Hub) CallMacCloseCurrent(timeout time.Duration) (json.RawMessage, error
 		return nil, err
 	}
 	var reply struct {
-		Success bool `json:"success"`
+		Success       bool `json:"success"`
+		ErrorFallback bool `json:"errorFallback"`
 	}
 	if err := json.Unmarshal(result, &reply); err != nil || !reply.Success {
 		return nil, errors.New("Mac close request was not accepted")
+	}
+	// 升级前已加载的页面不会自动换脚本。只在旧脚本原生关窗失败、恢复就绪时，
+	// 通过原连接切走错误文档，不能走按最新连接选页的手动开窗接口。
+	if !reply.ErrorFallback && isMacErrorPage(before) {
+		if err := h.recoverLegacyMacError(client, before, deadline); err != nil {
+			return nil, err
+		}
 	}
 	// 回执不是关闭成功。覆盖旧页约 3 秒的自动重连间隔，隐藏和 apiReady=false 都不算退出。
 	if err := h.waitMacPageExit(before, deadline, 3200*time.Millisecond); err != nil {
@@ -70,6 +79,42 @@ func (h *Hub) CallMacCloseCurrent(timeout time.Duration) (json.RawMessage, error
 		return nil, errors.New("Mac close not confirmed: connection lost without pagehide evidence")
 	}
 	return json.Marshal(map[string]interface{}{"success": true, "closed": true, "message": "旧页面已确认退出"})
+}
+
+func isMacErrorPage(page ClientStatus) bool {
+	u, err := url.Parse(page.Href)
+	return err == nil && u.Scheme == "https" && u.Host == "channels.weixin.qq.com" && u.User == nil &&
+		(u.Path == "/web/pages/error" || u.Path == "/web/pages/error/") && page.PagePath == u.Path && page.WorkID == "" &&
+		page.PageInstanceID != "" && page.ActiveRequests == 0
+}
+
+func (h *Hub) recoverLegacyMacError(client *Client, before ClientStatus, deadline time.Time) error {
+	// 旧版先上报 apiReady=false，1.5 秒内未收到 pagehide 才恢复 true。
+	// 没有这次状态转换、页面已变化或原连接已断开时，不补发导航。
+	if !before.APIReady || client.Status().APIReady {
+		return nil
+	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-client.ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		state := client.Status()
+		if !isMacErrorPage(state) || state.PageInstanceID != before.PageInstanceID || state.Href != before.Href {
+			return nil
+		}
+		if remaining := time.Until(deadline); state.APIReady && remaining > 0 {
+			_, err := h.callAPIOnClient(client, domActionKey, DOMActionBody{
+				Action: "open_link", Target: "page", PageInstanceID: before.PageInstanceID,
+				URL: "https://channels.weixin.qq.com/web/pages/feed?skipLiteApp=1",
+			}, remaining)
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *Hub) waitMacPageExit(before ClientStatus, deadline time.Time, quietPeriod time.Duration) error {

@@ -31,6 +31,59 @@ precondition(!health([page(["href":"https://channels.weixin.qq.com/web/pages/fee
 precondition(!health([page(["visible":false])]).hasMacEntry)
 let backgroundHome = page(["visible":false, "href":"https://liteapp.weixin.qq.com/a/finder/app/pages/lite/home", "page_path":"/a/finder/app/pages/lite/home"])
 precondition(health([backgroundHome]).hasMacEntry)
+var disconnected = HealthStatus(status:"healthy", hub_ready:true, clientCount:0, apiReady:false, clientPagePath:"", clientStatuses:[])
+precondition(disconnected.disconnectedForRecovery)
+let search = "https://channels.weixin.qq.com/web/pages/s?q=test&skipLiteApp=1"
+disconnected.service_pid = 71
+disconnected.client_generation = 15
+let loss = HomeLoss(disconnected, at:1)!
+precondition(loss.unchanged(disconnected))
+precondition(!loss.unchanged(nil))
+precondition(!loss.canRecover(retried:false, at:12, target:search))
+precondition(!loss.canRecover(retried:true, at:8.9, target:search))
+precondition(!loss.canRecover(retried:true, at:12, target:""))
+precondition(!loss.canRecover(retried:true, at:12, target:"https://example.com/web/pages/s"))
+precondition(loss.canRecover(retried:true, at:9, target:search))
+disconnected.client_generation = 16
+precondition(!loss.unchanged(disconnected))
+disconnected.client_generation = 15
+disconnected.service_pid = 72
+precondition(!loss.unchanged(disconnected))
+let root = URL(fileURLWithPath:"/tmp/skills/com.wanfan.sph-keyword/2.0.8")
+let owner = RecoveryOwner(protocolVersion:2,taskKey:"task",pid:71,skillRoot:root.path,skillId:"com.wanfan.sph-keyword")
+precondition(owner.matches(cwd:root,service:71))
+precondition(!owner.matches(cwd:root,service:72))
+precondition(!owner.matches(cwd:root.deletingLastPathComponent(),service:71))
+let results = page(["href":search,"page_path":"/web/pages/s","page_instance_id":"new-search"])
+precondition(health([results]).readyTarget(URLComponents(string:search)!)?.instance == "new-search")
+precondition(health([results]).readyTarget(URLComponents(string:search + "2&q=other")!) == nil)
+disconnected.hub_ready = false
+precondition(!disconnected.disconnectedForRecovery)
+func recovery(_ pages: [HealthStatus.Page]) -> HealthStatus {
+    HealthStatus(status:"healthy", hub_ready:true, clientCount:pages.count, apiReady:true, clientPagePath:"", clientStatuses:pages)
+}
+precondition(!recovery([backgroundHome]).disconnectedForRecovery)
+precondition(recovery([backgroundHome]).recoveryHome?.usable == false)
+let home = page(["href":backgroundHome.href, "page_path":backgroundHome.pagePath])
+precondition(recovery([home]).recoveryHome?.usable == true)
+// 复现现场的 hidden → visible → hidden → visible，第一次短暂可见不能当作恢复。
+var tracker = HomeRecoveryTracker()
+precondition(tracker.observe(recovery([backgroundHome]), at:0) == .switchAgain)
+precondition(tracker.observe(recovery([backgroundHome]), at:10) == .wait)
+precondition(tracker.observe(recovery([home]), at:33.524) == .wait)
+precondition(tracker.observe(recovery([backgroundHome]), at:34.892) == .wait)
+precondition(tracker.observe(recovery([home]), at:35.441) == .wait)
+precondition(tracker.observe(recovery([home]), at:36) == .wait)
+precondition(tracker.observe(recovery([home]), at:37.5) == .ready(home.pagePath))
+let otherHome = page(["href":home.href, "page_path":home.pagePath, "page_instance_id":"other"])
+precondition(tracker.observe(recovery([otherHome]), at:40) == .wait)
+precondition(tracker.observe(recovery([home]), at:41) == .wait)
+precondition(tracker.observe(recovery([]), at:42) == .wait)
+precondition(tracker.observe(recovery([home]), at:44) == .wait)
+precondition(recovery([page()]).recoveryHome == nil)
+precondition(recovery([home, page()]).recoveryHome == nil)
+precondition(recovery([page(["href":home.href, "page_path":home.pagePath, "work_id":"task"])]).recoveryHome == nil)
+precondition(recovery([page(["href":home.href, "page_path":home.pagePath, "last_seen_at":"2020-01-01T00:00:00Z"])]).recoveryHome == nil)
 precondition(!health([backgroundHome]).hasTaskPages)
 precondition(health([backgroundHome, page(["href":"https://channels.weixin.qq.com/web/pages/profile?username=synthetic", "page_path":"/web/pages/profile"])]).hasTaskPages)
 precondition(!health([page()]).hasTaskPages)
@@ -50,6 +103,17 @@ precondition(health([existing]).readyTarget(blank) == nil)
 precondition(health([page(["href":"https://channels.weixin.qq.com/web/pages/feed?oid=new"])]).readyTarget(target) == nil)
 precondition(health([page(["work_id":"old-work", "href":"https://channels.weixin.qq.com/web/pages/feed?oid=old"])]).readyTarget(target) == nil)
 precondition(health([page(["visible":false]), existing]).readyTarget(target)?.workID == "new-work")
+let share = URLComponents(string:"https://weixin.qq.com/sph/Example1?from=share")!
+let feedPath = "/a/finder/app/pages/lite/feed"
+let feedData: [String:Any] = ["href":"https://liteapp.weixin.qq.com"+feedPath+"?eid=dynamic&context_id=one", "page_path":feedPath, "work_id":"correct", "short_link_id":"Example1"]
+func shared(_ overrides:[String:Any]) -> HealthStatus.Page {
+  page(feedData.merging(overrides) { _,new in new })
+}
+precondition(health([backgroundHome,shared([:])]).readyTarget(share)?.workID == "correct")
+for overrides: [String:Any] in [["visible":false],["work_id":""],["short_link_id":"Example2"],["short_link_id":""],["api_ready":false],["page_instance_id":""],["href":"https://example.com"+feedPath],["href":share.string!],["href":"https://channels.weixin.qq.com/finder-preview/pages/sph?id=Example1"]] {
+    precondition(health([shared(overrides)]).readyTarget(share) == nil)
+}
+precondition(health([page(["href":share.string!])]).readyTarget(share) == nil)
 print("Swift readiness assertions passed")
 `;
     const dir = mkdtempSync(join(tmpdir(), 'sph-swift-readiness-'));

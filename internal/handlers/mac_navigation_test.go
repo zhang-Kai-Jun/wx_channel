@@ -48,3 +48,16 @@ func TestMacPageErrorPreservesRequestBody(t *testing.T) {
 		}
 	}
 }
+
+func TestMacReadinessSignalsArePageSpecific(t *testing.T) {
+	h := newScriptResponseTestHandler(t)
+	for _, platform := range []string{"darwin", "windows"} {
+		h.platform = platform
+		for _, page := range []string{"/web/pages/home", "/web/pages/feed", "/finder-preview/pages/sph", "/web/pages/profile"} {
+			code := h.buildInjectedScripts(page)
+			if strings.Contains(code, "window.__sph_mac_feed=true;") != (platform == "darwin" && page == "/web/pages/feed") || strings.Contains(code, "window.__sph_mac_home_port=") != (platform == "darwin" && page == "/web/pages/home") {
+				t.Fatalf("unexpected flags: %s %s", platform, page)
+			}
+		}
+	}
+}

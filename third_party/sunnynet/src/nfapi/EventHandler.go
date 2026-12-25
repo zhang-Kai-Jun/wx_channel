@@ -164,10 +164,14 @@ func tcpConnectRequest(id uint64, pConnInfo *NF_TCP_CONN_INFO) {
 		return
 	}
 
+	// 外部 80 端口为微信短连接（MMTLS / 票据等），不涉及视频号 HTTPS 注入，直接放行避免经代理/TUN 建连超时。
 	// 回环连接仅放行本服务自身端口及微信内部 IPC；发往本地系统代理（如 127.0.0.1:7897）的流量必须继续重定向进 SunnyNet。
 	_, remote := pConnInfo.RemoteAddress.GetIP()
+	remotePort := pConnInfo.RemoteAddress.GetPort()
+	if !remote.IsLoopback() && remotePort == 80 {
+		return
+	}
 	if remote.IsLoopback() {
-		remotePort := pConnInfo.RemoteAddress.GetPort()
 		if remotePort == ProcessPortInt {
 			return
 		}

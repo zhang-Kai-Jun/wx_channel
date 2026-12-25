@@ -447,22 +447,17 @@ var HostArray sync.Mutex
 func init() {
 	go func() {
 		for {
-			HostArray.Lock()
-			CertDownloadHostArray = make([]string, 0)
-			CertDownloadHostArray = append(CertDownloadHostArray, CertDownloadHost1)
-			CertDownloadHostArray = append(CertDownloadHostArray, CertDownloadHost2)
-			adders, err := net.InterfaceAddrs()
-			if err == nil {
-				for _, addr := range adders {
-					if ipNet, ok := addr.(*net.IPNet); ok && !ipNet.IP.IsLoopback() {
-						if ipNet.IP.To4() != nil {
-							CertDownloadHostArray = append(CertDownloadHostArray, ipNet.IP.String())
-						} else if ipNet.IP.To16() != nil {
-							//CertDownloadHostArray = append(CertDownloadHostArray, ipNet.IP.String())
-						}
+			// 网卡枚举可能阻塞，不能让本地 HTTP 请求在此期间等待。
+			hosts := []string{CertDownloadHost1, CertDownloadHost2}
+			if addrs, err := net.InterfaceAddrs(); err == nil {
+				for _, addr := range addrs {
+					if ipNet, ok := addr.(*net.IPNet); ok && !ipNet.IP.IsLoopback() && ipNet.IP.To4() != nil {
+						hosts = append(hosts, ipNet.IP.String())
 					}
 				}
 			}
+			HostArray.Lock()
+			CertDownloadHostArray = hosts
 			HostArray.Unlock()
 			time.Sleep(5 * time.Second)
 		}
@@ -962,7 +957,7 @@ func CopyString(src string) string {
 }
 
 // CopyBuffer 转发数据
-func CopyBuffer(dst *ReadWriteObject, src io.Reader, dstConn net.Conn, srcConn *GoWinHttp.PoolInfo, SetBodyValue func([]byte, error) []byte, ExpectLen int, SetReqHeadsValue func(string) []byte, ContentType string, setOut func(), Method string) {
+func CopyBuffer(dst *ReadWriteObject, src io.Reader, dstConn net.Conn, srcConn *GoWinHttp.PoolInfo, SetBodyValue func([]byte, error) []byte, ExpectLen int, SetReqHeadsValue func(string) []byte, ContentType string, setOut func(), Method string) error {
 	size := 512
 	MaxSize := 5 * 1024 * 1024 //5M
 	IsText := ContentTypeIsText(ContentType)
@@ -988,9 +983,8 @@ func CopyBuffer(dst *ReadWriteObject, src io.Reader, dstConn net.Conn, srcConn *
 		SetBodyValue(nil, nil)
 		bb := SetReqHeadsValue(strconv.Itoa(ExpectLen))
 		_ = dstConn.SetDeadline(time.Now().Add(5 * time.Second))
-		_, _ = dst.Write(bb)
-		bb = make([]byte, 0)
-		return
+		_, err := dst.Write(bb)
+		return err
 	}
 	for {
 		_ = srcConn.SetDeadline(time.Now().Add(time.Duration(30) * time.Second))
@@ -1016,13 +1010,16 @@ func CopyBuffer(dst *ReadWriteObject, src io.Reader, dstConn net.Conn, srcConn *
 					}
 				}
 				if ew != nil {
-					return
+					return ew
 				}
 				if nr != nw {
-					return
+					return io.ErrShortWrite
+				}
+				if er == io.EOF {
+					return nil
 				}
 				if er != nil {
-					return
+					return er
 				}
 				continue
 			} else if ExpectLen > 0 && ExpectLen == buff.Len() {
@@ -1035,12 +1032,17 @@ func CopyBuffer(dst *ReadWriteObject, src io.Reader, dstConn net.Conn, srcConn *
 				_body := Doe(SetBodyValue(buff.Bytes(), nil))
 				_head := SetReqHeadsValue(strconv.Itoa(len(_body)))
 				_ = dstConn.SetDeadline(time.Now().Add(5 * time.Second))
-				_, _ = dst.Write(_head)
-				_, _ = dst.Write(_body)
-				_head = make([]byte, 0)
-				_body = make([]byte, 0)
+				_, headErr := dst.Write(_head)
+				_, bodyErr := dst.Write(_body)
+				if er != io.EOF {
+					return er
+				}
+				if headErr != nil {
+					return headErr
+				}
+				return bodyErr
 			}
-			return
+			return nil
 		}
 	}
 }

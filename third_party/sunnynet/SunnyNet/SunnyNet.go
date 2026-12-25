@@ -18,6 +18,8 @@ import (
 	"github.com/qtgolang/SunnyNet/src/GoWinHttp"
 	"github.com/qtgolang/SunnyNet/src/HttpCertificate"
 	"github.com/qtgolang/SunnyNet/src/crypto/tls"
+	"github.com/qtgolang/SunnyNet/src/netdiag"
+	NFapi "github.com/qtgolang/SunnyNet/src/nfapi"
 	"github.com/qtgolang/SunnyNet/src/websocket"
 	"io"
 	"io/ioutil"
@@ -38,7 +40,6 @@ import (
 func init() {
 	//使用全部-1个CPU性能,例如你电脑CPU是4核心 那么就使用4-1 使用3核心的的CPU性能
 	runtime.GOMAXPROCS(runtime.NumCPU() - 1)
-	CrossCompiled.SetNetworkConnectNumber()
 }
 
 // TargetInfo 请求连接信息
@@ -601,22 +602,31 @@ func (s *ProxyRequest) MustTcpProcessing(aheadData []byte, Tag string) {
 		aheadData = nil
 		s.releaseTcp()
 	}()
+	trace := netdiag.Begin("tcp", s.Target.Host, netdiag.TCP)
+	trace.Attempts = 1
 	var RemoteTCP net.Conn
+	dialer := net.Dialer{Deadline: time.Now().Add(15 * time.Second)}
 	if Portly.S5TypeProxy {
 		if s.Target.Port == 0 {
 			return
 		}
-		c, err := net.DialTimeout("tcp", Portly.Address, 15*time.Second)
+		c, err := dialer.Dial("tcp", Portly.Address)
 		if err != nil {
+			trace.Finish(0, err)
 			return
 		}
-		if GoWinHttp.ConnectS5(&c, Portly, s.Target.Host, s.Target.Port) == false {
+		trace.Next(netdiag.Proxy)
+		if err = c.SetDeadline(dialer.Deadline); err == nil {
+			err = GoWinHttp.ConnectS5WithError(&c, Portly, s.Target.Host, s.Target.Port)
+		}
+		if err != nil {
+			trace.Finish(0, err)
 			_ = c.Close()
 			return
 		}
 		RemoteTCP = c
 	} else {
-		RemoteTCP, err = net.DialTimeout("tcp", s.Target.String(), 15*time.Second)
+		RemoteTCP, err = dialer.Dial("tcp", s.Target.String())
 
 	}
 	defer func() {
@@ -625,8 +635,10 @@ func (s *ProxyRequest) MustTcpProcessing(aheadData []byte, Tag string) {
 		}
 	}()
 	if RemoteTCP != nil && Tag == public.TagTcpSSLAgreement {
+		trace.Next(netdiag.TLS)
 		certificate, er := s.Global.getCertificate(s.Target.String())
 		if er != nil {
+			trace.Finish(0, er)
 			return
 		}
 		fig := &tls.Config{Certificates: []tls.Certificate{*certificate}, ServerName: HttpCertificate.ParsingHost(s.Target.String())}
@@ -635,10 +647,21 @@ func (s *ProxyRequest) MustTcpProcessing(aheadData []byte, Tag string) {
 		if obj != nil {
 			fig.CipherSuites = obj
 		}
+		if er := RemoteTCP.SetDeadline(dialer.Deadline); er != nil {
+			trace.Finish(0, er)
+			return
+		}
 		tlsConn := tls.Client(RemoteTCP, fig)
 		err = tlsConn.Handshake()
 		RemoteTCP = tlsConn
 	}
+	if err == nil && RemoteTCP != nil {
+		if er := RemoteTCP.SetDeadline(time.Time{}); er != nil {
+			trace.Finish(0, er)
+			return
+		}
+	}
+	trace.Finish(0, err)
 	if err == nil && RemoteTCP != nil {
 		tw := public.NewReadWriteObject(RemoteTCP)
 		{
@@ -927,10 +950,22 @@ func (s *ProxyRequest) httpProcessing(aheadData []byte, DefaultPort, Tag string)
 		aheadData = make([]byte, 0)
 		aheadData = nil
 	}()
-	//缓冲区读取字节流
-	ReadData, WhetherExceedsLength := s.ConnRead(aheadData, false)
-	//从字节流中取出HOST
-	host := public.GetHost(string(ReadData))
+	// 只计已收到首字节的请求，避免把长连接等待下一次请求的时间计入读取耗时。
+	readRequest := func(data []byte) ([]byte, bool, string) {
+		started := time.Now()
+		buffered := s.RwObj.Reader.Buffered() > 0 || len(data) > 0
+		raw, large := s.ConnRead(data, false)
+		host := public.GetHost(string(raw))
+		if buffered && len(raw) > 0 && time.Since(started) >= time.Second {
+			limit := 2 * time.Second
+			if isLocalRequest(host) {
+				limit = time.Second
+			}
+			netdiag.Observe("request_read", host, netdiag.Read, started, limit, nil)
+		}
+		return raw, large, host
+	}
+	ReadData, WhetherExceedsLength, host := readRequest(aheadData)
 	if host != public.NULL && host != s.Target.Host {
 		s.Target.Parse(host, DefaultPort)
 	}
@@ -961,8 +996,7 @@ func (s *ProxyRequest) httpProcessing(aheadData []byte, DefaultPort, Tag string)
 		if e != nil {
 			return
 		}
-		ReadData, WhetherExceedsLength = s.ConnRead(nil, false)
-		host = public.GetHost(string(ReadData))
+		ReadData, WhetherExceedsLength, host = readRequest(nil)
 		if host != "" {
 			s.Target.Parse(host, DefaultPort)
 		}
@@ -1137,7 +1171,7 @@ func (s *ProxyRequest) Error(error error) {
 		_ = s.RwObj.Flush()
 	}
 }
-func (s *ProxyRequest) doRequest() error {
+func (s *ProxyRequest) doRequest(trace *netdiag.Trace) error {
 	if s.Request == nil {
 		return errors.New("request is nil")
 	}
@@ -1153,6 +1187,7 @@ func (s *ProxyRequest) doRequest() error {
 	if s.WinHttp == nil {
 		s.WinHttp = GoWinHttp.NewGoWinHttp()
 	}
+	s.WinHttp.Trace = trace
 	s.WinHttp.GetTLSValues = s.Global.GetTLSValues
 	s.WinHttp.SetTlsConfig(cfg)
 	s.WinHttp.SetProxy(s.Proxy)
@@ -1212,6 +1247,7 @@ func (s *ProxyRequest) https() {
 		//如果是TLS请求设置3秒超时来处理握手信息
 		_ = tlsConn.SetDeadline(time.Now().Add(3 * time.Second))
 		//开始握手
+		started := time.Now()
 		msg, _serverName, _err := tlsConn.ClientHello()
 		if _serverName != "" && s.IsMustTcpRules(_serverName) {
 			if s.Global.disableTCP {
@@ -1229,6 +1265,7 @@ func (s *ProxyRequest) https() {
 		if HelloMsg != nil {
 			//如果得到了握手信息
 			if err != nil {
+				netdiag.Observe("client_tls", s.Target.Host, netdiag.TLS, started, 2*time.Second, err)
 				//但是有错误 ，就直接返回，不在继续处理
 				return
 			}
@@ -1247,6 +1284,7 @@ func (s *ProxyRequest) https() {
 			//继续握手
 			err = tlsConn.ServerHandshake(HelloMsg)
 		}
+		netdiag.Observe("client_tls", s.Target.Host, netdiag.TLS, started, 2*time.Second, err)
 	} else {
 		err = errors.New("No HTTPS ")
 	}
@@ -1339,7 +1377,14 @@ func (s *ProxyRequest) handleWss() bool {
 			ProxyUrl += s.Proxy.User + ":" + s.Proxy.Pass + "@" + s.Proxy.Address
 		}
 		//发送请求
+		trace := netdiag.Begin("websocket", s.Request.URL.Hostname(), netdiag.TCP)
+		trace.Attempts = 1
 		Server, r, er := dialer.ConnDialContext(s.Request, ProxyUrl)
+		status := 0
+		if r != nil {
+			status = r.StatusCode
+		}
+		trace.Finish(status, er)
 		s.Response = r
 		defer func() {
 			if Server != nil {
@@ -1468,7 +1513,20 @@ func (s *ProxyRequest) handleWss() bool {
 	}
 	return false
 }
+func isLocalRequest(host string) bool {
+	if strings.Contains(host, ":") {
+		if name, _, err := net.SplitHostPort(host); err == nil {
+			host = name
+		}
+	}
+	return strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") || net.ParseIP(host).IsLoopback()
+}
+
 func (s *ProxyRequest) CompleteRequest(req *http.Request) {
+	trace := netdiag.Begin("http", req.URL.Hostname(), netdiag.Handler)
+	if isLocalRequest(trace.Host) {
+		trace.Kind, trace.Path, trace.Limit = "local", req.URL.Path, time.Second
+	}
 	//储存 要发送的请求体
 	s.Request = req
 	defer func() {
@@ -1513,7 +1571,10 @@ func (s *ProxyRequest) CompleteRequest(req *http.Request) {
 	s.CallbackBeforeRequest()
 	//回调中设置 不发送 直接响应指定数据 或终止发送
 	if s.Response != nil {
-		_, _ = s.RwObj.Write(public.StructureBody(s.Response))
+		status := s.Response.StatusCode
+		trace.Next(netdiag.Write)
+		_, err := s.RwObj.Write(public.StructureBody(s.Response))
+		trace.Finish(status, err)
 		return
 	}
 	var err error
@@ -1521,21 +1582,35 @@ func (s *ProxyRequest) CompleteRequest(req *http.Request) {
 	if s.handleWss() {
 		return
 	}
-	err = s.doRequest()
+	err = s.doRequest(trace)
 
 	if err != nil || s.Response == nil {
 		if s.Response == nil && err == nil {
 			err = errors.New("[Sunny]No data obtained")
 		}
+		trace.Finish(0, err)
 		s.Error(err)
 		return
 	}
 	if s.Response.Header == nil {
 		err = errors.New("[Sunny]Response.Header=null")
+		trace.Finish(s.Response.StatusCode, err)
 		s.Error(err)
 		return
 	}
+	status := s.Response.StatusCode
+	// 长连接只计到开始转发，避免把视频播放时长当作请求等待时间。
+	if status >= 400 {
+		trace.Finish(status, nil)
+		trace = nil
+	} else {
+		trace.Next(netdiag.Body)
+	}
 	setOut := func() {
+		if trace != nil {
+			trace.Finish(status, nil)
+			trace = netdiag.Begin("stream", trace.Host, netdiag.Body)
+		}
 		//大数据转发时调用，避免超时问题
 		if s.WinHttp != nil {
 			if s.WinHttp.WinPool != nil {
@@ -1604,7 +1679,10 @@ func (s *ProxyRequest) CompleteRequest(req *http.Request) {
 		Method = req.Method
 	}
 
-	public.CopyBuffer(s.RwObj, s.Response.Body, s.Conn, s.WinHttp.WinPool, SetBodyValue, Length, SetReqHeadsValue, s.Response.Header.Get("Content-Type"), setOut, Method)
+	err = public.CopyBuffer(s.RwObj, s.Response.Body, s.Conn, s.WinHttp.WinPool, SetBodyValue, Length, SetReqHeadsValue, s.Response.Header.Get("Content-Type"), setOut, Method)
+	if trace != nil && (trace.Kind != "stream" || err != nil) {
+		trace.Finish(status, err)
+	}
 }
 func (s *ProxyRequest) sendHttp(req *http.Request) {
 	if req.URL == nil {
@@ -1726,6 +1804,7 @@ func (s *ProxyRequest) SocketForward(dst bufio.Writer, src *public.ReadWriteObje
 
 // Sunny  请使用 NewSunny 方法 请不要直接构造
 type Sunny struct {
+	pidProxy              uint32 // 仅接管指定 PID 时，本地直连无需扫描系统 TCP 表
 	certCache             *Cache
 	disableTCP            bool                 //禁止TCP连接
 	certificates          []byte               //CA证书原始数据
@@ -2113,7 +2192,26 @@ func (s *Sunny) SetGoCallback(httpCall func(Conn *HttpConn), tcpCall func(Conn *
 
 // StartProcess 开始进程代理
 func (s *Sunny) StartProcess() bool {
+	return s.startProcess(CrossCompiled.NFapi_ApiInit, 0)
+}
+
+// StartPIDProxy 只接管显式注册的 PID，不安装全局 TCP 或 UDP 规则。
+func (s *Sunny) StartPIDProxy() bool {
+	return s.startProcess(NFapi.InitPIDProxy, 1)
+}
+
+func (s *Sunny) SetProxyPIDs(pids []uint32) error {
+	if atomic.LoadUint32(&s.pidProxy) == 0 || CrossCompiled.NFapi_SunnyPointer() != uintptr(unsafe.Pointer(s)) {
+		return errors.New("PID proxy not started")
+	}
+	return NFapi.SetProxyPIDs(pids)
+}
+
+func (s *Sunny) startProcess(initDriver func() bool, pidOnly uint32) bool {
 	if CrossCompiled.NFapi_IsInit() {
+		if atomic.LoadUint32(&s.pidProxy) != pidOnly {
+			return false
+		}
 		if CrossCompiled.NFapi_ProcessPortInt() != 0 && CrossCompiled.NFapi_SunnyPointer() != uintptr(unsafe.Pointer(s)) {
 			CrossCompiled.NFapi_MessageBox("启动失败：", "已在其他Sunny对象启动\r\n\r\n不能多次加载驱动", 0x00000010)
 			return false
@@ -2123,7 +2221,13 @@ func (s *Sunny) StartProcess() bool {
 	}
 	CrossCompiled.NFapi_SunnyPointer(uintptr(unsafe.Pointer(s)))
 	CrossCompiled.NFapi_ProcessPortInt(uint16(s.Port()))
-	CrossCompiled.NFapi_IsInit(CrossCompiled.NFapi_ApiInit())
+	if !initDriver() {
+		CrossCompiled.NFapi_ProcessPortInt(0)
+		CrossCompiled.NFapi_SunnyPointer(0)
+		return false
+	}
+	atomic.StoreUint32(&s.pidProxy, pidOnly)
+	CrossCompiled.NFapi_IsInit(true)
 	CrossCompiled.NFapi_UdpSendReceiveFunc(s.udpNFSendReceive)
 	return CrossCompiled.NFapi_IsInit()
 }
@@ -2189,6 +2293,7 @@ func (s *Sunny) Start() *Sunny {
 	}
 	tcpListen, err := net.Listen("tcp", "0.0.0.0:"+strconv.Itoa(s.port))
 	if err != nil {
+		netdiag.Begin("listen_tcp", "localhost", netdiag.Accept).Finish(0, err)
 		s.Error = err
 		return s
 	}
@@ -2200,6 +2305,7 @@ func (s *Sunny) Start() *Sunny {
 	}
 	udpListen, err := net.ListenUDP("udp", udpListenAddr)
 	if err != nil {
+		netdiag.Begin("listen_udp", "localhost", netdiag.Accept).Finish(0, err)
 		s.Error = err
 		_ = tcpListen.Close()
 		return s
@@ -2247,17 +2353,23 @@ func (s *Sunny) listenTcpGo() {
 	defer func() { s.isRun = false }()
 	for {
 		c, err := (*s.tcpSocket).Accept()
+		// 空闲监听本身没有耗时上限，只记录非正常退出。
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			netdiag.Begin("listener", "127.0.0.1", netdiag.Accept).Finish(0, err)
+		}
 		if err != nil && strings.Index(err.Error(), "timeout") == -1 {
 			s.Error = err
 			break
 		}
 		if err == nil {
-			go s.handleClientConn(c, nil)
+			go s.handleClientConn(c, nil, time.Now())
 		}
 	}
 }
 
-func (s *Sunny) handleClientConn(conn net.Conn, tgt *TargetInfo) {
+func (s *Sunny) handleClientConn(conn net.Conn, tgt *TargetInfo, accepted time.Time) {
+	netdiag.ConnectionOpened()
+	defer netdiag.ConnectionClosed()
 	Theoni := atomic.AddInt64(&public.Theology, 1)
 	//存入会话列表 方便停止时，将所以连接断开
 	s.lock.Lock()
@@ -2300,6 +2412,7 @@ func (s *Sunny) handleClientConn(conn net.Conn, tgt *TargetInfo) {
 			info := CrossCompiled.NFapi_GetTcpConnectInfo(u)
 			if info != nil {
 				//如果是 通过 NFapi 驱动进来的数据 对连接信息进行赋值
+				netdiag.Observe("win_dispatch", info.RemoteAddress, netdiag.Dispatch, accepted, time.Second, nil)
 				req.Pid = info.Pid
 				req.Target.Parse(info.RemoteAddress, info.RemoteProt, info.V6)
 				req.Target.Parse(req.Target.String(), 0)
@@ -2314,7 +2427,11 @@ func (s *Sunny) handleClientConn(conn net.Conn, tgt *TargetInfo) {
 	default:
 		break
 	}
-	req.Pid = CrossCompiled.GetTcpInfoPID(conn.RemoteAddr().String(), s.port)
+	if atomic.LoadUint32(&s.pidProxy) == 0 {
+		req.Pid = CrossCompiled.GetTcpInfoPID(conn.RemoteAddr().String(), s.port)
+	}
+	// 单独统计接收连接后的调度和 PID 查询，排除对端主动空闲时间。
+	netdiag.Observe("dispatch", "", netdiag.Dispatch, accepted, time.Second, nil)
 	//若不是 通过 NFapi 驱动进来的数据 那么就是通过代理传递过来的数据
 	//进行预读1个字节的数据
 	peek, err := req.RwObj.Peek(1)

@@ -34,6 +34,8 @@ void closeTcpConnectionInit() {
 	}
 }
 
+int ntohs2(u_short v);
+
 // 将指定的 TCP 连接关闭
 void closeTcpConnectionByPid(DWORD pid, DWORD ulAf) {
 	// 如果函数指针变量未初始化，退出函数
@@ -61,6 +63,10 @@ void closeTcpConnectionByPid(DWORD pid, DWORD ulAf) {
 			// 遍历 TCP 连接列表，查找指定 PID 的连接
 			for (DWORD i = 0; i < tcpTable->dwNumEntries; i++) {
 				MIB_TCPROW_OWNER_PID* tcpRow = &tcpTable->table[i];
+				// 按 PID 重连时保留微信 80 端口短连接（不进入代理拦截），避免打断票据/消息链路。
+				if (pid != (DWORD)-1 && ntohs2((u_short)tcpRow->dwRemotePort) == 80) {
+					continue;
+				}
 				if ((pid == -1 && tcpRow->dwState == MIB_TCP_STATE_ESTAB) || (tcpRow->dwOwningPid == pid && tcpRow->dwState == MIB_TCP_STATE_ESTAB)) {
 					// 关闭指定的 TCP 连接
 					MIB_TCPROW tcpRow2;

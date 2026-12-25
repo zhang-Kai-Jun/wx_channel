@@ -134,6 +134,8 @@ func (app *App) Run() (runErr error) {
 		}
 	})
 	defer stopSessionDiagnostics()
+	stopNetworkLog := diagnostics.StartNetworkLog(utils.LogNetworkWarning)
+	defer stopNetworkLog()
 
 	// 确保端口设置正确
 	app.Sunny.SetPort(app.Port)
@@ -232,7 +234,7 @@ func (app *App) Run() (runErr error) {
 	app.upstreamProxyURL, stopUpstreamRelay = startMacUpstreamRelay()
 	defer stopUpstreamRelay()
 
-	app.Sunny.SetGoCallback(GlobalHttpCallback, liteAppTCPCallback(), nil, nil)
+	app.Sunny.SetGoCallback(GlobalHttpCallback, nil, nil, nil)
 	sunnyErr := app.Sunny.Start().Error
 	if sunnyErr != nil {
 		if os_env == "darwin" {
@@ -398,10 +400,6 @@ func (app *App) HandleRequest(Conn *SunnyNet.HttpConn) {
 			Conn.Request.Header.Del("If-Modified-Since")
 		}
 
-		if domainpolicy.IsTargetHost(host) {
-			utils.Info("[HTTP请求] %s Host=%s Path=%s (PID=%d)", Conn.Request.Method, host, Conn.Request.URL.Path, Conn.PID)
-		}
-
 		for _, interceptor := range app.requestInterceptors {
 			if interceptor != nil && interceptor.Handle(Conn) {
 				return
@@ -413,22 +411,10 @@ func (app *App) HandleRequest(Conn *SunnyNet.HttpConn) {
 			Conn.SetAgent(app.upstreamProxyURL)
 		}
 	} else if Conn.Type == public.HttpResponseOK {
-		if domainpolicy.IsTargetHost(host) && Conn.Response != nil {
-			utils.Info("[HTTP响应] %s %s 状态=%d", Conn.Request.Method, Conn.Request.URL.Path, Conn.Response.StatusCode)
-		}
-
 		for _, interceptor := range app.responseInterceptors {
 			if interceptor != nil && interceptor.Handle(Conn) {
 				return
 			}
-		}
-	} else if Conn.Type == public.HttpRequestFail {
-		reqURL := ""
-		if Conn.Request != nil && Conn.Request.URL != nil {
-			reqURL = Conn.Request.URL.String()
-		}
-		if domainpolicy.IsTargetHost(host) {
-			utils.Warn("[HTTP失败] %s 错误: %s (PID=%d)", reqURL, Conn.GetError(), Conn.PID)
 		}
 	}
 }

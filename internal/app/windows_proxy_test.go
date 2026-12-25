@@ -3,8 +3,6 @@ package app
 import (
 	"runtime"
 	"testing"
-
-	"github.com/qtgolang/SunnyNet/SunnyNet"
 )
 
 type recordingWindowsProxy struct {
@@ -12,9 +10,8 @@ type recordingWindowsProxy struct {
 	systemChanges []bool
 }
 
-func (p *recordingWindowsProxy) StartProcess() bool                { return p.driverReady }
-func (p *recordingWindowsProxy) ProcessAddPid(int) *SunnyNet.Sunny { return nil }
-func (p *recordingWindowsProxy) ProcessDelPid(int) *SunnyNet.Sunny { return nil }
+func (p *recordingWindowsProxy) StartPIDProxy() bool         { return p.driverReady }
+func (p *recordingWindowsProxy) SetProxyPIDs([]uint32) error { return nil }
 func (p *recordingWindowsProxy) SetIeProxy(off bool) bool {
 	p.systemChanges = append(p.systemChanges, off)
 	return true

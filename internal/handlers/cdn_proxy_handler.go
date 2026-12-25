@@ -79,7 +79,8 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 
 	needsRewrite := h.scriptHandler.isJavaScriptResource(host, path)
 	upstream := *Conn.Request.URL
-	strictWebAPICache := needsRewrite && !domainpolicy.IsLiteAppSDKResource(host, path)
+	sdk := domainpolicy.IsLiteAppSDKResource(host, path)
+	strictWebAPICache := needsRewrite && !sdk
 	if strictWebAPICache {
 		query := upstream.Query()
 		if query.Has(webAPICacheKey) {
@@ -97,13 +98,34 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 		now := time.Now()
 		cached, ok := h.cachedResponse(cacheKey, Conn.Request.Header, now)
 		if ok {
+			if sdk {
+				utils.LogFileInfo("[LiteAppSDK] cache=hit status=200 bytes=%d", len(cached.body))
+			}
 			Conn.StopRequest(http.StatusOK, cached.body, cached.responseHeaders(now))
 			return true
 		}
 	}
 
 	targetURL := "https://res.wx.qq.com" + cacheKey
-	statusCode, respHeaders, body, err := h.fetchWithRetry(Conn.Request.Context(), targetURL, Conn.Request.Header, needsRewrite)
+	ctx := Conn.Request.Context()
+	if sdk {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+	}
+	statusCode, respHeaders, body, err := h.fetchWithRetry(ctx, targetURL, Conn.Request.Header, needsRewrite, sdk)
+	if sdk && (err != nil || statusCode != http.StatusOK) {
+		// 失败响应不能作为有效脚本落盘，也不要再交给通用转发器重复请求。
+		headers := copySafeResponseHeaders(respHeaders)
+		headers.Set("Cache-Control", "no-store")
+		if err != nil {
+			statusCode = http.StatusBadGateway
+			body = nil
+		}
+		utils.Warn("[LiteAppSDK] load_failed status=%d bytes=%d", statusCode, len(body))
+		Conn.StopRequest(statusCode, body, headers)
+		return true
+	}
 	if err != nil {
 		return false
 	}
@@ -112,6 +134,14 @@ func (h *CDNProxyHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	canCacheBody := !strictWebAPICache
 	if needsRewrite && statusCode == http.StatusOK {
 		rewritten, rewrote := h.scriptHandler.RewriteJSBody(host, path, body)
+		if sdk {
+			if !rewrote {
+				utils.Warn("[LiteAppSDK] runtime_unavailable")
+				Conn.StopRequest(http.StatusBadGateway, []byte{}, http.Header{"Cache-Control": {"no-store"}})
+				return true
+			}
+			utils.LogFileInfo("[LiteAppSDK] cache=miss status=200 source_bytes=%d output_bytes=%d", len(body), len(rewritten))
+		}
 		if rewrote {
 			body = rewritten
 			canCacheBody = !strictWebAPICache || bytes.Contains(body, []byte(webAPIRegistrationMarker))
@@ -162,7 +192,36 @@ func inferCDNContentType(path string) string {
 	}
 }
 
-func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, origHeaders http.Header, skipConditional bool) (status int, headers http.Header, data []byte, resultErr error) {
+// 只对固定的 LiteApp SDK 静态 GET 处理空 400 和临时网关故障。
+// 有正文的 400、权限错误和限流等按上游状态直接返回。
+func retryLiteAppSDK(status int, header http.Header, body []byte) bool {
+	switch status {
+	case http.StatusBadRequest:
+		return len(body) == 0
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return header.Get("Retry-After") == ""
+	case http.StatusOK:
+		content := bytes.TrimSpace(body)
+		kind := strings.ToLower(strings.TrimSpace(strings.SplitN(header.Get("Content-Type"), ";", 2)[0]))
+		return len(content) == 0 || content[0] == '<' || kind == "text/html" || kind == "application/json"
+	}
+	return false
+}
+
+// 仅对重试请求使用独立连接，避免中断其他窗口正在使用的连接池。
+func (h *CDNProxyHandler) fetchClient(fresh bool) *http.Client {
+	transport, ok := h.client.Transport.(*http.Transport)
+	if !fresh || !ok {
+		return h.client
+	}
+	client := *h.client
+	next := transport.Clone()
+	next.DisableKeepAlives = true
+	client.Transport = next
+	return &client
+}
+
+func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, origHeaders http.Header, skipConditional, sdk bool) (status int, headers http.Header, data []byte, resultErr error) {
 	// 拦截器成功响应的状态和总耗时由 SunnyNet 记录。这里补充回退前的失败和重试。
 	trace := netdiag.Begin("mac_cdn", "res.wx.qq.com", netdiag.Fetch)
 	defer func() {
@@ -171,7 +230,8 @@ func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, 
 		}
 	}()
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	const attempts = 3
+	for attempt := 0; attempt < attempts; attempt++ {
 		trace.Attempts++
 		trace.Next(netdiag.Fetch)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -190,7 +250,11 @@ func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, 
 				}
 			}
 		}
-		resp, err := h.client.Do(req)
+		client := h.fetchClient(sdk && attempt > 0)
+		if client != h.client {
+			defer client.CloseIdleConnections()
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 		} else {
@@ -201,12 +265,19 @@ func (h *CDNProxyHandler) fetchWithRetry(ctx context.Context, targetURL string, 
 				if len(body) > maxRewriteBodySize {
 					return 0, nil, nil, errors.New("cdn response exceeds max size")
 				}
-				return resp.StatusCode, resp.Header, body, nil
+				if !sdk || !retryLiteAppSDK(resp.StatusCode, resp.Header, body) {
+					return resp.StatusCode, resp.Header, body, nil
+				}
+				utils.Warn("[LiteAppSDK] invalid_response attempt=%d status=%d bytes=%d", attempt+1, resp.StatusCode, len(body))
+				if attempt+1 == attempts && resp.StatusCode != http.StatusOK {
+					return resp.StatusCode, resp.Header, body, nil
+				}
+				readErr = errors.New("unusable LiteApp SDK response")
 			}
 			lastErr = readErr
 		}
 		trace.FailedAttempt(lastErr)
-		if attempt < 2 {
+		if attempt+1 < attempts {
 			select {
 			case <-ctx.Done():
 				return 0, nil, nil, ctx.Err()

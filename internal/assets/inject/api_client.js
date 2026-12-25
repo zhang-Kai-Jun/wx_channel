@@ -2316,11 +2316,18 @@ window.__wx_api_client = {
       // get_url 操作 - 获取当前页面 URL
       if (action === 'get_url') {
         console.log('[API客户端] get_url 请求');
-        return {
-          success: true,
-          message: '获取 URL 成功',
-          url: window.location.href
-        };
+        var urlResult = { success: true, message: '获取 URL 成功', url: window.location.href };
+        // 只读诊断：区分详情页已连接和工具栏已挂载，渲染状态不影响 URL 回执。
+        if (window.__sph_mac_feed) {
+          try {
+            var tools = document.querySelectorAll('#wx-feed-comment-icon, #wx-feed-copy-link-icon, #wx-feed-dom-icon, #wx-feed-store-snapshot-icon, #wx-feed-comment-snapshot-icon, #wx-feed-comment-count-icon');
+            urlResult.toolbar_count = tools.length;
+            urlResult.toolbar_rendered = Array.from(tools).filter(function (el) {
+              return el.getClientRects().length && window.getComputedStyle(el).visibility === 'visible';
+            }).length;
+          } catch (_) {}
+        }
+        return urlResult;
       }
 
       // get_video_cards 操作 - 获取视频卡片列表

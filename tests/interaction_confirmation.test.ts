@@ -158,6 +158,191 @@ for (const liked of [true, false]) test(`当前作品缺少点赞控件时不读
     assert.equal(result.success, false); assert.equal(clicks, 0);
   } finally { f.close(); }
 });
+for (const state of ['已点赞', '已推荐']) {
+  for (const field of ['aria-label', 'aria-description', 'text']) {
+    test(`爱心仅通过 ${field} 显示${state}时，查询和重复执行都不点取消`, async () => {
+      const f = setup('<div class="bottom-area"><button class="op-item"><i class="feed-like-icon"></i><span class="op-text"></span></button></div>');
+      let clicks = 0;
+      try {
+        const doc = f.window.document;
+        const button = doc.querySelector('button');
+        if (field === 'text') button.querySelector('span').textContent = state;
+        else button.setAttribute(field, state);
+        doc.addEventListener('click', () => clicks++);
+        assert.equal((await f.run('get_status')).isLiked, true);
+        assert.equal(f.window.__wx_parsers__.getUnlikeBtn(doc.querySelector('.bottom-area')), null);
+        assert.equal((await f.run('do_like')).isLiked, true);
+        assert.equal(clicks, 0);
+      } finally { f.close(); }
+    });
+  }
+
+  test(`点赞后爱心变为${state}带计数，确认成功且不重复点`, async () => {
+    const f = setup('<div class="bottom-area"><div class="click-box" role="button" aria-label="推荐，9"><i class="feed-like-icon"></i></div></div>');
+    let clicks = 0;
+    try {
+      const button = f.window.document.querySelector('[role="button"]');
+      button.onclick = () => { clicks++; button.setAttribute('aria-label', state + '，10'); };
+      assert.equal((await f.run('get_status')).isLiked, false);
+      assert.equal((await f.run('do_like')).success, true);
+      assert.equal((await f.run('do_like')).isLiked, true);
+      assert.equal(clicks, 1);
+    } finally { f.close(); }
+  });
+}
+
+test('大拇指、评论和正文中的已点赞或已推荐不算爱心状态', async () => {
+  const f = setup('<div class="bottom-area"><div class="op-item" aria-label="喜欢，3">已点赞</div><div class="op-item" aria-label="评论，3">已推荐</div><span>已点赞</span></div>');
+  let clicks = 0;
+  try {
+    f.window.document.addEventListener('click', () => clicks++);
+    assert.equal((await f.run('get_status')).isLiked, false);
+    assert.equal((await f.run('do_like')).success, false);
+    assert.equal(clicks, 0);
+  } finally { f.close(); }
+});
+
+const compactBar = `<div class="feed-interact">
+  <div role="button" class="op-item" aria-label="喜欢，66">66</div>
+  <div class="feed-interact__item"><div role="button" aria-label="分享，1"></div><div role="menu"><div role="menuitem">收藏</div></div></div>
+  <div class="feed-interact__item relative"><div class="click-box op-item" role="button" aria-haspopup="true" aria-expanded="false" aria-label="更多">更多</div>
+    <div role="menu" style="display:none"><div role="menuitem">推荐视频</div><div role="menuitem">评论</div></div>
+  </div></div>`;
+const compactFeed = `<div class="slides-item" hidden>${compactBar.replace('推荐视频', '取消推荐')}</div>
+  <div class="slides-item"><div id="flow-feed-current"></div><div class="bottom-area">${compactBar}</div></div>`;
+const editor = '<div class="input-box"><textarea class="weui-textarea"></textarea><button role="button">发送</button></div>';
+
+test('小窗已推荐时从收起的菜单读状态，不悬浮也不点取消推荐', async () => {
+  const f = setup(compactFeed.replace('推荐视频', '取消推荐'));
+  let interactions = 0;
+  try {
+    const doc = f.window.document;
+    doc.addEventListener('click', () => interactions++);
+    doc.addEventListener('mouseenter', () => interactions++, true);
+    assert.equal((await f.run('get_status')).isLiked, true);
+    assert.equal((await f.run('do_like')).isLiked, true);
+    assert.equal(interactions, 0);
+  } finally { f.close(); }
+});
+
+for (const changed of [true, false]) test(`小窗悬浮后只点一次推荐视频，菜单收起后确认状态，changed=${changed}`, async () => {
+  let hovered = false;
+  const f = setup(compactFeed, (w) => {
+    if (hovered) w.document.querySelector('.bottom-area [aria-label="更多"]').nextElementSibling.style.display = 'flex';
+  });
+  const clicks: string[] = [];
+  try {
+    const doc = f.window.document;
+    const more = doc.querySelector('.bottom-area [aria-label="更多"]');
+    more.parentElement.onmouseenter = () => { hovered = true; };
+    doc.addEventListener('click', (e: any) => clicks.push(e.target.textContent));
+    more.nextElementSibling.firstElementChild.onclick = () => {
+      hovered = false;
+      more.nextElementSibling.style.display = 'none';
+      if (changed) more.nextElementSibling.firstElementChild.outerHTML = '<div role="menuitem">取消推荐</div>';
+    };
+    assert.equal((await f.run('get_status')).isLiked, false);
+    const result = await f.run('do_like');
+    assert.deepEqual(clicks, ['推荐视频']);
+    assert.equal(result.success, changed);
+    if (!changed) assert.equal(result.resultUnknown, true);
+    assert.equal((await f.run('get_status')).isLiked, changed);
+  } finally { f.close(); }
+});
+
+test('小窗仅悬浮当前作品的更多，点评论而不点取消推荐，填写并发送一次', async () => {
+  const f = setup(compactFeed.replace('推荐视频', '取消推荐'));
+  const clicks: string[] = [];
+  try {
+    const doc = f.window.document;
+    const more = doc.querySelector('.bottom-area [aria-label="更多"]');
+    more.onmouseenter = () => { more.nextElementSibling.style.display = 'flex'; };
+    more.nextElementSibling.lastElementChild.onclick = () => {
+      more.closest('.slides-item').insertAdjacentHTML('beforeend', editor);
+    };
+    doc.addEventListener('click', (e: any) => clicks.push(e.target.textContent));
+    assert.equal((await f.run('do_comment')).success, true);
+    assert.deepEqual(clicks, ['评论', '发送']);
+    assert.equal(doc.querySelector('textarea').value, 'new comment');
+  } finally { f.close(); }
+});
+
+test('没有独立评论入口时复用已打开的输入框', async () => {
+  const f = setup(editor);
+  let sends = 0;
+  try {
+    f.window.document.querySelector('button').onclick = () => sends++;
+    assert.equal((await f.run('do_comment')).success, true);
+    assert.equal(sends, 1);
+  } finally { f.close(); }
+});
+
+for (const action of ['do_like', 'do_comment']) test(`小窗菜单未展开时不点击隐藏项：${action}`, async () => {
+  const f = setup(compactFeed);
+  let clicks = 0;
+  try {
+    f.window.document.addEventListener('click', () => clicks++);
+    assert.equal((await f.run(action)).success, false);
+    assert.equal(clicks, 0);
+  } finally { f.close(); }
+});
+
+test('悬浮期间推荐状态更新，跳过操作而不取消推荐', async () => {
+  const f = setup(compactFeed);
+  let clicks = 0;
+  try {
+    const doc = f.window.document;
+    doc.addEventListener('click', () => clicks++);
+    const more = doc.querySelector('.bottom-area [aria-label="更多"]');
+    more.onmouseenter = () => {
+      more.nextElementSibling.firstElementChild.textContent = '取消推荐';
+      more.nextElementSibling.style.display = 'flex';
+    };
+    assert.equal((await f.run('do_like')).isLiked, true);
+    assert.equal(clicks, 0);
+  } finally { f.close(); }
+});
+
+for (const action of ['do_like', 'do_comment']) test(`小窗悬浮期间切换作品，阻止点击：${action}`, async () => {
+  const f = setup(compactFeed);
+  let clicks = 0;
+  try {
+    const doc = f.window.document;
+    doc.addEventListener('click', () => clicks++);
+    const more = doc.querySelector('.bottom-area [aria-label="更多"]');
+    more.onmouseenter = () => {
+      more.nextElementSibling.style.display = 'flex';
+      doc.getElementById('flow-feed-current').id = 'flow-feed-next';
+    };
+    const result = await f.run(action);
+    assert.equal(result.success, false);
+    assert.equal(result.retryable, false);
+    assert.equal(clicks, 0);
+  } finally { f.close(); }
+});
+
+test('正常窗口优先独立爱心和评论按钮，缩小时忽略隐藏的旧爱心', async () => {
+  const f = setup(compactFeed.replace('推荐视频', '取消推荐'));
+  const clicks: string[] = [];
+  try {
+    const doc = f.window.document;
+    const area = doc.querySelector('.bottom-area');
+    area.insertAdjacentHTML('beforeend', '<button aria-label="推荐" class="click-box"><i class="feed-like-icon"></i>赞</button><button aria-label="评论，1">评论区</button>');
+    const like = area.querySelector('button');
+    const comment = area.querySelector('[aria-label^="评论"]');
+    like.onclick = () => like.setAttribute('aria-description', '点按取消推荐');
+    comment.onclick = () => area.insertAdjacentHTML('afterend', editor);
+    doc.addEventListener('click', (e: any) => clicks.push(e.target.textContent));
+    assert.equal((await f.run('get_status')).isLiked, false);
+    assert.equal((await f.run('do_like')).isLiked, true);
+    assert.equal((await f.run('do_comment')).success, true);
+    like.hidden = true;
+    like.removeAttribute('aria-description');
+    assert.equal((await f.run('do_like')).isLiked, true);
+    assert.deepEqual(clicks, ['赞', '评论区', '发送']);
+  } finally { f.close(); }
+});
+
 for (const state of ['unchanged', 'cleared', 'removed']) test(`评论完成填写和发送点击即记提交成功，不依赖旧输入框：${state}`, async () => {
   const f = setup(form); let sends = 0;
   try {

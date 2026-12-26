@@ -2032,6 +2032,29 @@ window.__wx_api_client = {
       await new Promise(function(resolve) { setTimeout(resolve, ms); });
       _assertActionIdentity();
     }
+
+    // 小窗的菜单常驻 DOM，只有悬浮展开后才可点击。mouseenter 不冒泡，容器和按钮都要通知。
+    async function _openFeedMenuItem(scope, text) {
+      var parsers = window.__wx_parsers__;
+      var area = scope.querySelector('.bottom-area') || scope;
+      var more = parsers.getFeedMoreButton(area);
+      if (!more) return null;
+      var item = parsers.getFeedMenuItem(more, text);
+      if (!parsers.isVisibleControl(item)) {
+        _assertActionIdentity();
+        var container = more.parentElement;
+        more.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, view: window }));
+        container.dispatchEvent(new MouseEvent('mouseenter', { view: window }));
+        more.dispatchEvent(new MouseEvent('mouseenter', { view: window }));
+        for (var i = 0; i < 10; i++) {
+          await _checkedDelay(100);
+          if (self.getPlaybackScope() !== scope) return null;
+          item = parsers.getFeedMenuItem(parsers.getFeedMoreButton(area), text);
+          if (parsers.isVisibleControl(item)) break;
+        }
+      }
+      return parsers.isVisibleControl(item) && !item.disabled && item.getAttribute('aria-disabled') !== 'true' ? item : null;
+    }
     function _unknownMutation(message) {
       return { success: false, resultUnknown: true, retryable: false, message: message || '互动已提交，状态未确认，结果待核实' };
     }
@@ -2787,18 +2810,28 @@ window.__wx_api_client = {
             return { success: true, isLiked: true, message: '该视频已点赞' };
           }
           var likeBtn = window.__wx_parsers__.getUnlikeBtn(area);
+          var useMenu = !likeBtn;
+          if (useMenu) {
+            likeBtn = await _openFeedMenuItem(scope, '推荐视频');
+            // 展开期间推荐状态可能已经更新，绝不能点击“取消推荐”。
+            if (window.__wx_parsers__.isLiked(area)) {
+              return { success: true, isLiked: true, message: '该视频已点赞' };
+            }
+          }
           if (!likeBtn || !area.contains(likeBtn)) return { success: false, message: '未找到当前作品点赞按钮' };
           _assertActionIdentity();
           mutationSubmitted = true;
-          try {
-            likeBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, view: window }));
-            _assertActionIdentity();
-            likeBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
-            _assertActionIdentity();
-            likeBtn.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, cancelable: true, view: window }));
-            _assertActionIdentity();
-            likeBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
-          } catch(e) { if (e.pageIdentityResult) throw e; }
+          if (!useMenu) {
+            try {
+              likeBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, view: window }));
+              _assertActionIdentity();
+              likeBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+              _assertActionIdentity();
+              likeBtn.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, cancelable: true, view: window }));
+              _assertActionIdentity();
+              likeBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+            } catch(e) { if (e.pageIdentityResult) throw e; }
+          }
           _assertActionIdentity();
           likeBtn.click();
           return await _confirmMutation(function() {
@@ -3003,17 +3036,20 @@ window.__wx_api_client = {
           var disabledResult = getCommentDisabledResult();
           if (disabledResult) return disabledResult;
           var scope = self.getPlaybackScope();
-          var commentBtn = window.__wx_parsers__.getCommentBtn(scope);
-
-          if (!commentBtn) {
-            logCommentStage('comment_button_missing');
-            console.log('[API客户端] 未找到评论按钮');
-            return { success: false, message: '未找到评论按钮' };
+          if (!scope) return { success: false, retryable: false, message: '当前播放区域未就绪' };
+          // 面板已展开时直接复用输入框，小窗此时可能没有独立的评论入口。
+          commentInput = window.__wx_parsers__.getCommentInput();
+          var commentBtn = !commentInput && window.__wx_parsers__.getCommentBtn(scope);
+          if (!commentInput && !commentBtn) {
+            commentBtn = await _openFeedMenuItem(scope, '评论');
+            commentInput = window.__wx_parsers__.getCommentInput();
           }
-
-          logCommentStage('comment_button_found', { visible: !!commentBtn.getClientRects().length });
-          // 只重试尚未发送的准备阶段；已经展开的面板不能再次点击入口关闭。
-          if (!window.__wx_parsers__.getCommentInput()) {
+          if (!commentInput) {
+            if (!commentBtn || !scope.contains(commentBtn)) {
+              logCommentStage('comment_button_missing');
+              return { success: false, message: '未找到评论按钮' };
+            }
+            logCommentStage('comment_button_found', { visible: true, menu: commentBtn.getAttribute('role') === 'menuitem' });
             _assertActionIdentity();
             commentBtn.click();
             await _checkedDelay(3000);
@@ -3021,8 +3057,6 @@ window.__wx_api_client = {
 
           window.__wx_parsers__.refreshAllDom();
           await _checkedDelay(1000);
-
-          console.log('[API客户端] 评论按钮已点击，等待浮层渲染');
 
           // 轮询查找输入框
           commentInput = null;
@@ -3926,7 +3960,7 @@ window.__wx_regex__ = {
   // 点赞/爱心正则（推荐/赞为爱心图标）
   REG_LIKE_UNLIKED: /^(推荐|点赞)$/,
   REG_LIKE_UNLIKED_WITH_NUM: /^(推荐|点赞)，[\d.万\+]+$/,
-  REG_LIKE_LIKED: /(取消推荐|取消点赞)$/,
+  REG_LIKE_LIKED: /^(?:已点赞|已推荐)(?:\s*[，,]?\s*\d+(?:\.\d+)?万?\+?)?$/,
 };
 
 // ---------- 解析函数 ----------
@@ -3934,7 +3968,28 @@ window.__wx_parsers__ = {
   // 辅助函数：获取可点击容器
   _getClickTarget: function(el) {
     if (!el) return null;
-    return el.closest('.click-box, [role="button"]') || el;
+    return el.closest('.click-box, [role="button"], button') || el.closest('.op-item') || el;
+  },
+
+  // 只在当前作品的互动栏匹配“更多”，排除分享菜单和播放器的“更多设置”。
+  getFeedMoreButton: function(area) {
+    if (!area) return null;
+    var self = this;
+    var buttons = Array.prototype.filter.call(area.querySelectorAll(
+      '.feed-interact .feed-interact__item > [role="button"][aria-label="更多"]'
+    ), function(btn) {
+      return self.isVisibleControl(btn) && btn.getAttribute('aria-disabled') !== 'true';
+    });
+    return buttons.length === 1 ? buttons[0] : null;
+  },
+
+  getFeedMenuItem: function(more, text) {
+    if (!more || !more.parentElement) return null;
+    var items = more.parentElement.querySelectorAll(':scope > [role="menu"] > [role="menuitem"]');
+    var matches = Array.prototype.filter.call(items, function(item) {
+      return item.textContent.trim() === text;
+    });
+    return matches.length === 1 ? matches[0] : null;
   },
 
   // ========== 点赞特征函数 ==========
@@ -3982,6 +4037,12 @@ window.__wx_parsers__ = {
   // 特征函数2：判断爱心按钮是否处于“已点赞/已点亮爱心”状态
   isLikedState: function(el) {
     if (!el || el.nodeType !== 1) return false;
+    // 图标和外层按钮都可能被选中，不能把已点亮按钮里的图标当成另一个未点赞入口。
+    var button = this._getClickTarget(el);
+    return this._hasLikedState(el) || (button !== el && this._hasLikedState(button));
+  },
+
+  _hasLikedState: function(el) {
     var label = (el.getAttribute('aria-label') || '').trim();
     var desc = (el.getAttribute('aria-description') || '').trim();
 
@@ -3994,7 +4055,9 @@ window.__wx_parsers__ = {
     if (label.includes('取消推荐') || label.includes('取消点赞')) {
       return true;
     }
-    if (window.__wx_regex__ && window.__wx_regex__.REG_LIKE_LIKED && window.__wx_regex__.REG_LIKE_LIKED.test(label)) {
+    // 部分爱心按钮只显示“已点赞”或“已推荐”，后面可能带数量。
+    var liked = window.__wx_regex__.REG_LIKE_LIKED;
+    if (liked.test(label) || liked.test(desc) || liked.test((el.innerText || el.textContent || '').trim())) {
       return true;
     }
 
@@ -4017,12 +4080,17 @@ window.__wx_parsers__ = {
       searchRoot = rootEl.closest('.slides-item') || rootEl.parentElement || rootEl;
     }
     var btns = searchRoot.querySelectorAll('.feed-like-icon, [aria-label*="推荐"], div[aria-label*="点赞"], .feed-interact .op-item, [class*="op-item"]');
-    return btns;
+    var self = this;
+    return Array.prototype.filter.call(btns, function(btn) {
+      return !btn.closest('[role="menu"]') && self.isVisibleControl(self._getClickTarget(btn));
+    });
   },
 
   // 判断是否已点赞
   isLiked: function(rootEl) {
-    return this.getLikedBtn(rootEl) !== null;
+    if (this.getLikedBtn(rootEl)) return true;
+    // 菜单收起时也保留推荐状态，查询和点击后的确认都不需要再展开。
+    return !!this.getFeedMenuItem(this.getFeedMoreButton(rootEl), '取消推荐') && !this.getUnlikeBtn(rootEl);
   },
 
   // 获取已点赞按钮

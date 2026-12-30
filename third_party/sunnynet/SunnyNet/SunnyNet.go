@@ -945,6 +945,9 @@ func (s *ProxyRequest) transparentProcessing() {
 
 // httpProcessing http请求处理过程
 func (s *ProxyRequest) httpProcessing(aheadData []byte, DefaultPort, Tag string) {
+	if s.handleLiteAppHTTPS(aheadData, Tag) {
+		return
+	}
 
 	defer func() {
 		aheadData = make([]byte, 0)
@@ -1016,10 +1019,6 @@ func (s *ProxyRequest) httpProcessing(aheadData []byte, DefaultPort, Tag string)
 
 // StartHTTPProcessing ...
 func (s *ProxyRequest) StartHTTPProcessing(RawBytes []byte, sProxy, Tag, DefaultPort string) {
-	RawBytes, ok := s.completeLiteAppHeader(RawBytes, Tag)
-	if !ok {
-		return
-	}
 	var setProxyHost = func(sS string) {
 		s.ProxyHost = sS
 	}

@@ -39,3 +39,6 @@ var KeepAliveJS []byte
 
 //go:embed inject/liteapp_runtime.js
 var LiteAppRuntimeJS []byte
+
+//go:embed inject/dom_capture.js
+var DOMCaptureJS []byte

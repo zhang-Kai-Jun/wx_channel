@@ -63,7 +63,9 @@ func (h *APIHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	if Conn == nil || Conn.Request == nil || Conn.Request.URL == nil {
 		return false
 	}
-	if !domainpolicy.AllowsChannelAPIForPlatform(domainpolicy.RequestHost(Conn.Request), h.targetOS()) {
+	host := domainpolicy.RequestHost(Conn.Request)
+	path := Conn.Request.URL.Path
+	if !domainpolicy.AllowsChannelAPIForPlatform(host, h.targetOS()) {
 		return false
 	}
 
@@ -73,8 +75,6 @@ func (h *APIHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 			utils.Error("APIHandler.Handle panic: %v", r)
 		}
 	}()
-
-	path := Conn.Request.URL.Path
 
 	// CORS 预检请求处理
 	if strings.HasPrefix(path, "/__wx_channels_api/") && Conn.Request.Method == "OPTIONS" {
@@ -187,6 +187,12 @@ func (h *APIHandler) Handle(Conn *SunnyNet.HttpConn) bool {
 	if h.HandleSavePageContent(Conn) {
 		return true
 	}
+	if h.HandleSavePageDOM(Conn) {
+		return true
+	}
+	if h.HandleDOMCaptureScript(Conn) {
+		return true
+	}
 	return false
 }
 
@@ -218,7 +224,12 @@ func (h *APIHandler) handleCORS(Conn *SunnyNet.HttpConn) {
 		headers.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	}
 	headers.Set("Access-Control-Allow-Headers", "Content-Type, X-Local-Auth")
-	applyChannelCORSHeadersForPlatform(headers, Conn.Request.Header.Get("Origin"), h.getConfig(), h.targetOS())
+	if Conn.Request != nil && Conn.Request.URL != nil && domainpolicy.IsWeChatSearchAPIPath(Conn.Request.URL.Path) {
+		headers.Set("Access-Control-Allow-Origin", "*")
+		headers.Set("Access-Control-Allow-Private-Network", "true")
+	} else {
+		applyChannelCORSHeadersForPlatform(headers, Conn.Request.Header.Get("Origin"), h.getConfig(), h.targetOS())
+	}
 	Conn.StopRequest(204, "", headers)
 }
 

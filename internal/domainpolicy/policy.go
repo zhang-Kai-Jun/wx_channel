@@ -54,6 +54,11 @@ func IsTargetHost(host string) bool {
 	return IsChannelPageHost(host) || NormalizeHost(host) == "res.wx.qq.com"
 }
 
+// IsWeChatSearchAPIPath 判断是否为搜一搜采集脚本回传 DOM 的私有 API 路径。
+func IsWeChatSearchAPIPath(path string) bool {
+	return path == "/__wx_channels_api/save_page_dom"
+}
+
 func AllowsChannelAPI(host string) bool {
 	return AllowsChannelAPIForPlatform(host, runtime.GOOS)
 }

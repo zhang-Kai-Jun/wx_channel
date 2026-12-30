@@ -61,3 +61,9 @@ func TestSharedCDNIsLimitedToFinderScripts(t *testing.T) {
 		t.Fatal("resource boundary is incorrect")
 	}
 }
+
+func TestWeChatSearchAPIPath(t *testing.T) {
+	if !IsWeChatSearchAPIPath("/__wx_channels_api/save_page_dom") || IsWeChatSearchAPIPath("/__wx_channels_api/health") {
+		t.Fatal("IsWeChatSearchAPIPath boundary is incorrect")
+	}
+}

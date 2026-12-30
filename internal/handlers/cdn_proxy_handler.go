@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"wx_channel/internal/domainpolicy"
-	// "wx_channel/internal/utils"
+	"wx_channel/internal/utils"
 
 	"github.com/qtgolang/SunnyNet/SunnyNet"
 	"github.com/qtgolang/SunnyNet/src/netdiag"
